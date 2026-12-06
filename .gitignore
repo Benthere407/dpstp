@@ -1,0 +1,7 @@
+# Only the addon itself is published. Saved data (per character sets, merits,
+# prestige, simulate configs, logs), backups and the tools folder stay local.
+*
+!.gitignore
+!README.md
+!*.lua
+blu_set_*.lua
