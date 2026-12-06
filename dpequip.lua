@@ -120,6 +120,21 @@ local ui = {
 };
 local best = nil;          -- dpbest module (M.attach_best)
 
+-- Calculate in the background (a progress bar shows while it runs; the game keeps going)
+local function run_calc(c, mode, label)
+    if best == nil then return; end
+    if best.busy and best.busy() then return; end
+    local cc = U.get_calc and U.get_calc() or c;
+    local function work()
+        if best.calculate_all then best.calculate_all(cc, mode); else best.calculate(cc, mode); end
+    end
+    if best.start_job then
+        best.start_job(label or 'Calculating', work, function(ok, err)
+            if not ok and best.states[mode] then best.states[mode].error = tostring(err):gsub('^[^:]*:%d+: ', ''); end
+        end);
+    else work(); end
+end
+
 local function res_item(id)
     local ok, r = pcall(function() return AshitaCore:GetResourceManager():GetItemById(id); end);
     if ok then return r; end
@@ -814,6 +829,7 @@ end
 -- per character in dpstp_gearsets_<name>.txt. Each set is scored with the Best
 -- tabs' model.
 local ws_type_combo, ws_combo;   -- weaponskill pickers (defined with the Best tabs)
+local food_combo;                -- food picker (defined with the Best tabs)
 local draw_simulate;             -- the Simulate tab (defined after the Best tabs)
 local okgd, geardb = pcall(require, 'dpgeardb');
 if not okgd or type(geardb) ~= 'table' then geardb = nil; end
@@ -1007,7 +1023,8 @@ local function entry_weapon(e)
     if geardb == nil or e.id == nil or e.id <= 0 then return nil; end
     local r = res_item(e.id);
     if r == nil then return nil; end
-    local w = geardb.weapon(tonumber(r.Skill) or 0, tonumber(r.Damage) or 0, tonumber(r.Delay) or 0, e.id, e.name, item_desc(r));
+    local sv = best and best.server_stats and best.server_stats[e.id] or nil;
+    local w = geardb.weapon(tonumber(r.Skill) or 0, (sv and sv.d) or tonumber(r.Damage) or 0, (sv and sv.y) or tonumber(r.Delay) or 0, e.id, e.name, item_desc(r));
     if w ~= nil then w.id, w.name = e.id, e.name; end
     return w;
 end
@@ -1394,14 +1411,76 @@ local function side_score(mode, set)
     if r == nil then return nil; end
     local key = mode .. '|' .. set_sig(set) .. '|' .. tostring(r.time);
     local c_ = side_cache[key];
-    if c_ ~= nil then return c_.v, c_.ws; end
+    if c_ ~= nil then return c_.v, c_.ws, c_.e; end
     local ok, e, wsn = pcall(best.score_set, mode, full_set(set));
     local v = nil;
     if ok and type(e) == 'table' then v = (mode == 'ws') and (e.ws_dmg or e.dps) or e.dps; end
     side_n = side_n + 1;
     if side_n > 200 then side_cache, side_n = {}, 0; end
-    side_cache[key] = { v = v, ws = (ok and type(e) == 'table') and wsn or nil };
-    return v, side_cache[key].ws;
+    side_cache[key] = { v = v, ws = (ok and type(e) == 'table') and wsn or nil, e = (ok and type(e) == 'table') and e or nil };
+    return v, side_cache[key].ws, side_cache[key].e;
+end
+
+-- The numbers beside a set box: TP sets - haste, accuracy, Store TP, Dual Wield and the
+-- way to 1000 TP; WS sets - the weaponskill, its stat modifiers, fTP and hits.
+local WS_STAT_ORDER = { 'str', 'dex', 'vit', 'agi', 'int', 'mnd', 'chr' };
+local function ws_mods_text(ws)
+    if ws == nil or ws.s == nil then return nil; end
+    local parts = {};
+    for _, k in ipairs(WS_STAT_ORDER) do
+        local v = ws.s[k];
+        if v and v > 0 then parts[#parts + 1] = ('%s %d%%'):format(k:upper(), math.floor(v * 100 + 0.5)); end
+    end
+    return #parts > 0 and table.concat(parts, '  ') or 'no stat modifier';
+end
+local function side_info(mode, set, x, y, w, h)
+    local HUD = U.HUD;
+    local lh = U.line_h();
+    local _, wsn, e = side_score(mode, set);
+    local lines = {};
+    local function add(col, t, tip) lines[#lines + 1] = { col, t, tip }; end
+    if e == nil then
+        add(HUD.faint, (best and best.states[mode].result == nil) and 'Press Calculate' or '--');
+    elseif mode == 'tp' then
+        local hc = (e.total_haste or 0) >= 79.9 and HUD.good or HUD.text;
+        local gh = math.floor((e.gear_haste or 0) + 0.5);
+        add(hc, ('Haste %.1f%%  (gear %d%s)'):format(e.total_haste or 0, gh, gh > 25 and ' / 25%' or '%'),
+            'Total haste (gear + magic + job abilities), cap 80%. Gear haste counts up to 25%;\n"gear 31 / 25%" = 31% worn, 6% of it wasted.');
+        add(HUD.text, ('Acc %d  hit %d%%%s'):format(math.floor(e.acc or 0), math.floor((e.hit or 0) * 100 + 0.5),
+            e.hit_sub and (' / %d%%'):format(math.floor(e.hit_sub * 100 + 0.5)) or ''), 'Accuracy, and the hit rate on the enemy you set (main / off hand).');
+        local dwt = '';
+        if (e.dw or 0) > 0 or (e.required_dw or 0) > 0 then
+            dwt = ('  DW %d/%d'):format(math.floor(e.dw or 0), math.floor(e.required_dw or 0));
+        end
+        add(HUD.text, ('STP %d  %d TP/swing%s'):format(math.floor(e.stp or 0), math.floor(e.tp_hit or 0), dwt),
+            'Store TP, TP per landed swing, and Dual Wield you have / need for the delay cap.');
+        add(HUD.tp or HUD.text, ('1000 TP: %.1f rounds  %.1fs'):format(e.rounds_1k or 0, e.time_1k or 0),
+            'Average rounds and time from 0 to 1000 TP (misses and Double / Triple / Quad Attack included).');
+        add(HUD.tp or HUD.text, ('After WS: %.1f rounds  %.1fs'):format(e.rounds_1k_ws or 0, e.time_1k_ws or 0),
+            ('From the TP the weaponskill gives back (%d) to 1000.'):format(math.floor(e.ws_return or 0)));
+        add(HUD.muted, ('Swings %d (%d after WS)'):format(e.swings_1k or 0, e.swings_1k_ws or 0), 'Landed swings needed to 1000 TP (a miss gives no TP).');
+    else
+        local W = best and best.dpws or nil;
+        local ws = (W and wsn) and W.LIST[wsn] or nil;
+        add(HUD.text, tostring(wsn or '?'), 'The weaponskill this set is scored with (the WS row at the top).');
+        local mods = ws_mods_text(ws);
+        if mods then add(HUD.accent2 or HUD.text, mods, 'Its stat modifiers: this much of each stat is added to the base damage.'); end
+        if ws then
+            local cls = ({ P = 'physical', M = 'magical', H = 'hybrid', B = 'breath', N = 'other' })[ws.c or 'P'] or '';
+            add(HUD.muted, ('%s  %d hit%s  fTP %.2f%s'):format(cls, e.hits or ws.h or 1, ((e.hits or ws.h or 1) == 1) and '' or 's',
+                e.ftp or 0, ws.r and ' (all hits)' or ''), 'Kind of weaponskill, hits, and fTP at the TP you use it at.');
+        end
+        add(HUD.text, ('Acc %d  hit %d%%  WSD %d%%'):format(math.floor(e.acc or 0), math.floor((e.hit or 0) * 100 + 0.5), math.floor(e.wsd or 0)),
+            'Accuracy and hit rate during the weaponskill, and Weapon Skill Damage from gear.');
+        add(HUD.muted, ('Att %d  crit %d%%'):format(math.floor(e.atk or 0), math.floor((e.crit or 0) * 100 + 0.5)), 'Attack and critical hit chance during the weaponskill.');
+    end
+    local yy = y + 2;
+    for _, l in ipairs(lines) do
+        if yy + lh > y + h then break; end
+        U.text(x, yy, l[1], trunc(l[2], w), 0.85);
+        if l[3] and not ui.drag and U.mouse_over(x, yy, w, lh) then imgui.SetTooltip(l[3]); end
+        yy = yy + lh * 0.95 + 2;
+    end
 end
 
 local function side_test_key(mode)
@@ -1605,6 +1684,59 @@ local function buffs_changed()
     score_cache.key = nil;
 end
 
+-- Enemy level box + enemy type picker (shared by the Best tabs and the Equipment tab:
+-- the same setting). Returns the x after them.
+local function enemy_lv_kind(ex, cy, bh, id)
+    local P = best.params;
+    local lh = U.line_h();
+    local my_lv = 75;
+    pcall(function() my_lv = AshitaCore:GetMemoryManager():GetPlayer():GetMainJobLevel() or 75; end);
+    if P.plan_level then my_lv = P.plan_level; end
+    local function changed()
+        for _, o in pairs(best.states) do o.result = nil; end
+        score_cache.key = nil;
+    end
+    U.text(ex, cy + 6, U.HUD.subtext, 'Lv');
+    ex = ex + U.text_w('Lv') + 6;
+    local lv_now = P.enemy_lv or my_lv;
+    ui.enemy_lv_buf = ui.enemy_lv_buf or { tostring(lv_now) };
+    if not ui.enemy_lv_edit and tonumber(ui.enemy_lv_buf[1]) ~= lv_now then ui.enemy_lv_buf[1] = tostring(lv_now); end
+    local ox, oy = imgui.GetCursorScreenPos();
+    imgui.SetCursorScreenPos({ ex, cy });
+    imgui.PushStyleColor(ImGuiCol_FrameBg, U.VC.bg);
+    imgui.PushStyleVar(ImGuiStyleVar_FramePadding, { 10, math.floor((bh - lh) * 0.5) });
+    imgui.PushStyleVar(ImGuiStyleVar_FrameRounding, 6);
+    imgui.PushItemWidth(Z(50));
+    imgui.InputText('##dp' .. id .. '_enemy_lv', ui.enemy_lv_buf, 4);
+    ui.enemy_lv_edit = imgui.IsItemActive();
+    imgui.PopItemWidth();
+    imgui.PopStyleVar(2);
+    imgui.PopStyleColor(1);
+    imgui.SetCursorScreenPos({ ox, oy });
+    if U.mouse_over(ex, cy, Z(50), bh) then
+        imgui.SetTooltip(('Enemy level, 1-150 (blank or your level = same as you, %d).'):format(my_lv));
+    end
+    if not ui.enemy_lv_edit then
+        local v = tonumber(ui.enemy_lv_buf[1]);
+        if v ~= nil then
+            v = math.max(1, math.min(150, math.floor(v)));
+            local want = (v ~= my_lv) and v or nil;
+            if want ~= P.enemy_lv then P.enemy_lv = want; changed(); end
+        elseif ui.enemy_lv_buf[1] == '' and P.enemy_lv ~= nil then
+            P.enemy_lv = nil; changed();
+        end
+    end
+    ex = ex + Z(50) + 8;
+    local kind_name = 'Normal';
+    for _, k in ipairs(best.ENEMY_KINDS or {}) do if k.k == (P.enemy_kind or 'normal') then kind_name = k.n; end end
+    styled_combo('##dp' .. id .. '_enemy_kind', ex, cy, Z(210), bh, kind_name, function()
+        for _, k in ipairs(best.ENEMY_KINDS or {}) do
+            if imgui.Selectable(k.n .. '##ek' .. id .. k.k, (P.enemy_kind or 'normal') == k.k) then P.enemy_kind = k.k; changed(); end
+        end
+    end);
+    return ex + Z(210) + 14;
+end
+
 -- the Buffs row: summary + a popup to plan with
 local function draw_buffs_row(x, y, w, bh)
     local HUD, VC = U.HUD, U.VC;
@@ -1786,6 +1918,12 @@ local function draw_equipment(c, x, y, w, h)
         U.text(px + 10, py + 5, (enabled == false) and HUD.faint or (on and HUD.text or HUD.subtext), label);
         return clicked and enabled ~= false, pw, hov;
     end
+    -- Layout: the choices (job, WS, buffs, enemy, food, set, buttons) in a column on the
+    -- left, the big equipment grid at the top right, then the six set boxes, each with
+    -- its numbers beside it (TP sets left, WS sets right).
+    local fx, fw = x, w;                         -- the whole area
+    local right_w = math.floor(math.max(Z(250), math.min(Z(330), fw * 0.4)));
+    w = fw - right_w;                            -- the choices column (the code below centres in it)
     local bh = lh + 10;
     local cw_ = math.min(w - 24, Z(340));
     local px = x + (w - cw_) * 0.5;
@@ -1899,6 +2037,28 @@ local function draw_equipment(c, x, y, w, h)
         py = py + bh + 6;
     end
 
+    -- enemy (level + type) and food: the same settings as the Best tabs
+    if best ~= nil then
+        local rw = math.min(w - 24, Z(560));
+        local rx = x + (w - rw) * 0.5;
+        local lab_w = U.text_w('Enemy') + 8;
+        U.text(rx, py + 5, HUD.muted, 'Enemy');
+        if U.mouse_over(rx, py, U.text_w('Enemy'), bh) then
+            imgui.SetTooltip('What you fight (the same setting as on the Best tabs).\nThe Best tabs show its estimated Evasion / Defense and more options.');
+        end
+        local ex = enemy_lv_kind(rx + lab_w, py, bh, 'eq');
+        local my_lv = best.params.plan_level or 75;
+        if best.params.plan_level == nil then pcall(function() my_lv = AshitaCore:GetMemoryManager():GetPlayer():GetMainJobLevel() or 75; end); end
+        local est = best.enemy_estimate and best.enemy_estimate(best.params.enemy_lv or my_lv, best.params.enemy_kind) or nil;
+        if est and ex < rx + rw then
+            U.text(ex, py + 5, HUD.faint, trunc(('EVA ~%d  DEF ~%d'):format(est.eva or 0, est.def or 0), rx + rw - ex));
+        end
+        py = py + bh + 6;
+        U.text(rx, py + 5, HUD.muted, 'Food');
+        food_combo(rx + lab_w, py, rw - lab_w, bh);
+        py = py + bh + 6;
+    end
+
     -- which set
     styled_combo('##dpset_pick', px, py, cw_, bh, view_label(ui.view), function()
         set_menu(ui.view, function(k) ui.view = k; ui.del_armed = nil; end);
@@ -1961,11 +2121,7 @@ local function draw_equipment(c, x, y, w, h)
         end, { enabled = next(set) ~= nil, tip = 'Save this gear as one of your sets' });
     end
     add('calc', 'Calculate', function()
-        if best ~= nil then
-            local cc = U.get_calc and U.get_calc() or c;
-            if best.calculate_all then best.calculate_all(cc, 'tp');
-            else best.calculate(cc, 'ws'); best.calculate(cc, 'tp'); end
-        end
+        run_calc(c, 'tp', 'Calculating the best WS and TP sets');
     end, { tip = 'Runs the Best WS and Best TP calculations (same as their Calculate buttons),\nso every set here can be scored and the calculated sets are filled in.' });
     -- lay the buttons out in lines
     local lines_, cur_l, cur_w = {}, {}, 0;
@@ -1988,21 +2144,19 @@ local function draw_equipment(c, x, y, w, h)
     end
     local top = py + lh + 6;
 
-    -- grid: as big as the space allows
-    local gap, lab_h = 8, lh * 0.8 + 6;
-    local area_top = top + lh * 2.6 + 16;
-    local stats_h = lh * 3 + 18 + 14 + lh * 2 + 16;
-    local area_h = (y + h - 34 - stats_h) - area_top;
-    local sz = math.floor(math.min((w - 40 - gap * 3) / 4, (area_h - 4 * lab_h - gap * 3) / 4, Z(54)));
+    -- the big grid, top right
+    local rx, rw = fx + w, right_w;
+    local gap, lab_h = 6, lh * 0.8 + 5;
+    local sz = math.floor(math.min((rw - 24 - gap * 3) / 4, Z(50)));
     local gw = sz * 4 + gap * 3;
     local gh = 4 * (sz + lab_h) + gap * 3;
-    local gx = x + (w - gw) * 0.5;
-    local gy = area_top + math.max(0, (area_h - gh) * 0.5);
+    local gx = rx + (rw - gw) * 0.5;
     -- name and jobs sit just above the grid
     local name = ui.who or '';
-    local ny = gy - lh * 2.6 - 16;
-    if name ~= '' then U.text(x + w * 0.5 - U.text_w(name) * 0.6, ny, HUD.text, name, 1.2); end
-    if ui.jobs then U.text(x + w * 0.5 - U.text_w(ui.jobs) * 0.5, ny + lh * 1.2 + 4, HUD.muted, ui.jobs); end
+    local ny = y + 10;
+    if name ~= '' then U.text(rx + rw * 0.5 - U.text_w(name) * 0.6, ny, HUD.text, name, 1.2); end
+    if ui.jobs then U.text(rx + rw * 0.5 - U.text_w(ui.jobs) * 0.5, ny + lh * 1.2 + 4, HUD.muted, ui.jobs); end
+    local gy = ny + lh * 2.4 + 12;
     for r, row in ipairs(GRID) do
         for k, s in ipairs(row) do
             local tx = gx + (k - 1) * (sz + gap);
@@ -2015,40 +2169,21 @@ local function draw_equipment(c, x, y, w, h)
 
     -- TP bar under the grid (your live TP)
     local current = U.current_tp or 0;
-    local by = gy + gh + 12;
+    local by = gy + gh + 8;
     local ready = current >= 1000;
     U.bar(gx, by, gw, 5, math.min(current, 1000) / 1000, ready and HUD.good or HUD.tp);
     if c.ws_return ~= nil then
         local mx = gx + gw * math.min(c.ws_return, 1000) / 1000;
         dl:AddRectFilled({ mx - 1, by - 3 }, { mx + 1, by + 8 }, U.col(HUD.warn, 0.9), 1);
     end
+    local right_bottom = by + 14;
 
-    -- character stats under the grid (live: what you wear now)
-    -- six small set boxes either side of the grid (TP left, WS right), from under the
-    -- buttons down to the bottom of the stats strip
-    local band_top, band_bot = top, by + 20 + lh * 3 + 18;
-    local sg = 2;
-    local sgap = 8;
-    local per = (band_bot - band_top - sgap * 2) / 3;
-    local side_room = (w - gw) * 0.5 - 22;
-    local st_ = math.floor(math.min(Z(40), (per - (lh + 18) - 3 * sg) / 4, (side_room - 12 - 3 * sg) / 4));
-    local sbw = 4 * st_ + 3 * sg + 12;
-    local sides = st_ >= Z(22);
-    local sw = math.min(w - 32, Z(460));
-    if sides then sw = math.max(gw, math.min(sw, w - 2 * (sbw + 22))); end
-    local sh = draw_stats(x + (w - sw) * 0.5, by + 20, sw);
-    if sides then
-        local bh_ = side_box_h(st_, sg);
-        local step = bh_ + math.max(sgap, (band_bot - band_top - 3 * bh_) / 2);
-        for i, which in ipairs({ 'mine', 'test', 'all' }) do
-            local yy = band_top + (i - 1) * step;
-            side_box('tp', which, x + 12, yy, sbw, st_, sg);
-            side_box('ws', which, x + w - 12 - sbw, yy, sbw, st_, sg);
-        end
-    end
+    -- character stats (live: what you wear now) under the buttons, left column
+    local sw = math.min(w - 24, Z(460));
+    local sh = draw_stats(x + (w - sw) * 0.5, top + 2, sw);
 
     -- how the shown set scores
-    local sy = by + 20 + sh + 10;
+    local sy = top + 2 + sh + 8;
     local lines = {};
     local v = score_view(set);
     if v == nil or (v.tp == nil and v.ws == nil) then
@@ -2078,13 +2213,42 @@ local function draw_equipment(c, x, y, w, h)
             lines = { { HUD.faint, 'Press Calculate to find this set.' } };
         end
     end
+    local sy0 = sy;
     for _, l in ipairs(lines) do
-        U.text(x + w * 0.5 - U.text_w(l[2]) * 0.5, sy, l[1], l[2]);
+        local t_ = trunc(l[2], w - 20);
+        U.text(x + math.max(10, w * 0.5 - U.text_w(t_) * 0.5), sy, l[1], t_);
         sy = sy + lh + 4;
     end
-    if U.mouse_over(x, by + 20 + sh + 6, w, lh * 2 + 12) and v ~= nil then
-        imgui.SetTooltip('Scored with the Best tabs\' model, your current food, and the weaponskill chosen there.\n'
+    if U.mouse_over(x, sy0 - 4, w, sy - sy0 + 4) and v ~= nil then
+        local full = {};
+        for _, l in ipairs(lines) do full[#full + 1] = l[2]; end
+        imgui.SetTooltip(table.concat(full, '\n') .. '\n\nScored with the Best tabs\' model, your current food, and the weaponskill chosen there.\n'
             .. 'Stats above are your live ones (what you wear now), not this set\'s.');
+    end
+
+    -- the six set boxes, each with its numbers beside it: TP sets left, WS sets right
+    local band_top = math.max(sy, right_bottom) + 6;
+    local band_bot = y + h - 8;
+    local sg, sgap = 2, 8;
+    local half = fw * 0.5;
+    local per = (band_bot - band_top - sgap * 2) / 3;
+    local st_ = math.floor(math.min(Z(36), (per - (lh + 18) - 3 * sg) / 4, (half * 0.5 - 12 - 3 * sg) / 4));
+    if st_ >= 12 then
+        local sbw = 4 * st_ + 3 * sg + 12;
+        local bh_ = side_box_h(st_, sg);
+        dl:AddRectFilled({ fx + half - 0.5, band_top + 4 }, { fx + half + 0.5, band_top + 3 * bh_ + 2 * sgap - 4 }, U.col(VC.line, 0.5));
+        for i, which in ipairs({ 'mine', 'test', 'all' }) do
+            local yy = band_top + (i - 1) * (bh_ + sgap);
+            for k, mode in ipairs({ 'tp', 'ws' }) do
+                local bx = fx + 10 + (k - 1) * half;
+                side_box(mode, which, bx, yy, sbw, st_, sg);
+                local key = (which == 'test') and side_test_key(mode) or (which .. '_' .. mode);
+                local sset = key and view_set(key) or nil;
+                side_info(mode, sset, bx + sbw + 10, yy + 6, half - sbw - 32, bh_ - 8);
+            end
+        end
+    else
+        U.text(fx + 12, band_top + 4, HUD.faint, 'Make the window taller to see the set boxes.');
     end
 end
 
@@ -2099,7 +2263,14 @@ local SKIP_LINE = { 'latent', 'set:', 'set bonus', 'unity', 'dynamis', 'campaign
     'salvage', 'in areas', 'pet:', 'avatar:', 'wyvern:', 'automaton:', 'luopan:', 'enchantment:', 'during',
     'when ', 'while ', 'vs. ', 'nighttime', 'daytime', 'weather', 'reives', 'ambuscade', 'odyssey' };
 
+-- the item text up to a latent effect's header (its stats follow on the next lines)
+local function before_latent(desc)
+    local at = (desc or ''):lower():find('latent', 1, true);
+    return at and desc:sub(1, at - 1) or (desc or '');
+end
+
 local function dt_from_text(desc, out)
+    desc = before_latent(desc);
     for line in (desc .. '\n'):gmatch('([^\n]*)\n') do
         local l = line:lower():gsub('"', ''):gsub('dmg%.', 'damage'):gsub('phys%.', 'physical'):gsub('mag%.', 'magic')
             :gsub('magical', 'magic'):gsub('%s+', ' ');
@@ -2123,6 +2294,7 @@ end
 -- Magic stats from item text: Magic Accuracy, Magic Atk. Bonus, Magic Damage,
 -- Magic Burst Damage (I) and Magic Burst Damage II.
 local function magic_from_text(desc, out)
+    desc = before_latent(desc);
     for line in (desc .. '\n'):gmatch('([^\n]*)\n') do
         local l = line:lower():gsub('"', ''):gsub('dmg%.', 'damage'):gsub('mag%.', 'magic'):gsub('atk%.', 'attack')
             :gsub('acc%.', 'accuracy'):gsub('%s+', ' ');
@@ -2631,7 +2803,7 @@ local function aftermath_summary(x, y, w)
     end
 end
 
-local function food_combo(x, y, w, h)
+food_combo = function(x, y, w, h)
     local HUD = U.HUD;
     local P = best.params;
     local F = best.dpfood;
@@ -2804,6 +2976,198 @@ local function compare_sets(mode)
     return v;
 end
 
+-- TP build chart (Best TP tab): time and landed swings to 1000 TP as one stat moves,
+-- with the swing tiers shaded. Returns the y below it.
+local TPC_STATS = { 'stp', 'haste', 'magic', 'dw' };
+local TPC_SHORT = { stp = 'Store TP', haste = 'Gear haste', magic = 'Buff haste', dw = 'Dual Wield' };
+local function draw_tp_chart(r, cx, cy, iw)
+    local dl = DL();
+    local HUD, VC = U.HUD, U.VC;
+    local lh = U.line_h();
+    ui.tpc = ui.tpc or { stat = 'stp', which = 'best', from_ws = true, open = true };
+    local T = ui.tpc;
+    -- header (click to fold)
+    local hh = lh + 12;
+    local hclick, hhov = U.hit('##dptpc_head', cx, cy, iw, hh);
+    if hclick then T.open = not T.open; end
+    U.card_bg(cx, cy, iw, hh, nil);
+    U.text(cx + 12, cy + 6, hhov and HUD.text or HUD.muted, (T.open and 'v  ' or '>  ') .. 'TP BUILD CHART', 0.9);
+    U.text(cx + 12 + U.text_w('>  TP BUILD CHART') * 0.9 + 14, cy + 6, HUD.faint,
+        'Time and swings to 1000 TP as one stat moves (the rest of the set held). Shaded bands = swing tiers.', 0.85);
+    cy = cy + hh + 6;
+    if not T.open then return cy + 6; end
+
+    -- pills: stat | set | start
+    local function pills(list, cur, x0, y0, id)
+        local px = x0;
+        for _, it in ipairs(list) do
+            local pw = U.text_w(it[2]) + 18;
+            local clicked, hov = U.hit('##dptpc_' .. id .. tostring(it[1]), px, y0, pw, lh + 8);
+            local on = cur == it[1];
+            dl:AddRectFilled({ px, y0 }, { px + pw, y0 + lh + 8 }, U.col(VC.accent, on and 0.34 or (hov and 0.16 or 0.06)), 6);
+            U.text(px + 9, y0 + 4, on and HUD.text or HUD.muted, it[2]);
+            if clicked then return it[1], px + pw; end
+            px = px + pw + 6;
+        end
+        return nil, px;
+    end
+    local sl = {};
+    for _, k in ipairs(TPC_STATS) do sl[#sl + 1] = { k, TPC_SHORT[k] }; end
+    local pick, px = pills(sl, T.stat, cx, cy, 's');
+    if pick then T.stat = pick; end
+    pick, px = pills({ { 'current', 'Wearing' }, { 'best', 'Best set' } }, T.which, px + 18, cy, 'w');
+    if pick then T.which = pick; end
+    pick = pills({ { true, 'After WS' }, { false, 'From 0 TP' } }, T.from_ws, px + 18, cy, 'f');
+    if pick ~= nil then T.from_ws = pick; end
+    cy = cy + lh + 16;
+
+    -- the sweep (cached per result and choice)
+    local key = table.concat({ tostring(r.time), T.stat, T.which, tostring(T.from_ws) }, '|');
+    if T.key ~= key then
+        local ok, sw, err = pcall(best.tp_sweep, r, T.which, T.stat, T.from_ws);
+        T.key, T.sw, T.err = key, ok and sw or nil, ok and err or tostring(sw);
+    end
+    local sw = T.sw;
+    if sw == nil then
+        U.text(cx + 4, cy, HUD.faint, tostring(T.err or 'No data.'));
+        return cy + lh + 14;
+    end
+
+    -- layout: two plots sharing the x axis
+    local ax = cx + 54;                    -- left axis
+    local aw = iw - 54 - 14;
+    local ph = Z(120);
+    local y1, y2 = cy + 4, cy + 4 + ph + 22;
+    local pts = sw.pts;
+    local function X(v) return ax + (v - sw.lo) / math.max(1e-6, sw.hi - sw.lo) * aw; end
+    local tmin, tmax, smin, smax = math.huge, -math.huge, math.huge, -math.huge;
+    for _, p in ipairs(pts) do
+        tmin, tmax = math.min(tmin, p.time), math.max(tmax, p.time);
+        smin, smax = math.min(smin, p.swings), math.max(smax, p.swings);
+    end
+    if tmax - tmin < 0.2 then tmin, tmax = tmin - 0.1, tmax + 0.1; end
+    tmin = math.max(0, tmin - (tmax - tmin) * 0.08); tmax = tmax + (tmax - tmin) * 0.08;
+    local sl0, sh0 = smin - 0.5, smax + 0.5;
+    local function YT(v) return y1 + ph - (v - tmin) / (tmax - tmin) * ph; end
+    local function YS(v) return y2 + ph - (v - sl0) / (sh0 - sl0) * ph; end
+
+    -- shaded swing tiers (alternate), across both plots
+    for i, t in ipairs(sw.tiers) do
+        local xa = X(t.from - sw.step * 0.5);
+        local xb = X(t.to + sw.step * 0.5);
+        xa, xb = math.max(ax, xa), math.min(ax + aw, xb);
+        local mine = sw.now.swings == t.swings;
+        local a = mine and 0.13 or ((i % 2 == 0) and 0.05 or 0.0);
+        if a > 0 then
+            dl:AddRectFilled({ xa, y1 }, { xb, y1 + ph }, U.col(VC.accent, a), 0);
+            dl:AddRectFilled({ xa, y2 }, { xb, y2 + ph }, U.col(VC.accent, a), 0);
+        end
+        if i > 1 then dl:AddLine({ xa, y2 }, { xa, y2 + ph }, U.col(VC.line, 0.6), 1); end
+    end
+    -- frames + y labels
+    for _, yy in ipairs({ y1, y2 }) do
+        dl:AddLine({ ax, yy + ph }, { ax + aw, yy + ph }, U.col(VC.line), 1);
+        dl:AddLine({ ax, yy }, { ax, yy + ph }, U.col(VC.line), 1);
+    end
+    U.text(ax + 6, y1 - 2, HUD.muted, 'Seconds to 1000 TP' .. (T.from_ws and ' after WS' or ''), 0.8);
+    U.text(ax + 6, y2 - 2, HUD.muted, 'Landed swings to 1000 TP' .. (T.from_ws and ' after WS' or ''), 0.8);
+    for k = 0, 2 do
+        local v = tmin + (tmax - tmin) * k / 2;
+        local s_ = ('%.1fs'):format(v);
+        U.text(ax - 6 - U.text_w(s_) * 0.8, YT(v) - lh * 0.4, HUD.faint, s_, 0.8);
+    end
+    local sstep = math.max(1, math.ceil((smax - smin + 1) / 6));
+    for v = smin, smax, sstep do
+        local s_ = tostring(v);
+        U.text(ax - 6 - U.text_w(s_) * 0.8, YS(v) - lh * 0.4, HUD.faint, s_, 0.8);
+        dl:AddLine({ ax, YS(v) }, { ax + aw, YS(v) }, U.col(VC.line, 0.25), 1);
+    end
+    -- x labels
+    local span = sw.hi - sw.lo;
+    local xstep = span <= 30 and 5 or (span <= 60 and 10 or 20);
+    for v = sw.lo, sw.hi, xstep do
+        local s_ = tostring(v);
+        U.text(X(v) - U.text_w(s_) * 0.4, y2 + ph + 4, HUD.faint, s_, 0.8);
+    end
+    U.text(ax + aw - U.text_w(sw.label) * 0.8, y2 + ph + 4 + lh, HUD.muted, sw.label, 0.8);
+
+    -- cap / required DW markers
+    local function vline(v, col, lab)
+        if v == nil or v < sw.lo or v > sw.hi then return; end
+        local xx = X(v);
+        for yy = y1, y2 + ph, 6 do dl:AddLine({ xx, yy }, { xx, math.min(yy + 3, y2 + ph) }, U.col(col, 0.8), 1); end
+        U.text(xx + 3, y1 + 2, col, lab, 0.75);
+    end
+    if sw.cap then vline(sw.cap, HUD.warn, 'cap ' .. tostring(sw.cap)); end
+    if sw.required_dw then vline(sw.required_dw, HUD.warn, 'DW for delay cap ' .. sw.required_dw); end
+    if sw.fastest and sw.fastest > sw.lo and not sw.cap and not sw.required_dw then
+        vline(sw.fastest, HUD.warn, 'fastest from ' .. sw.fastest);
+    end
+
+    -- the lines
+    local ct, cs = U.col(HUD.tp or VC.accent), U.col(VC.accent);
+    for i = 2, #pts do
+        local a, b = pts[i - 1], pts[i];
+        dl:AddLine({ X(a.x), YT(a.time) }, { X(b.x), YT(b.time) }, ct, 2);
+        dl:AddLine({ X(a.x), YS(a.swings) }, { X(b.x), YS(a.swings) }, cs, 2);
+        if b.swings ~= a.swings then dl:AddLine({ X(b.x), YS(a.swings) }, { X(b.x), YS(b.swings) }, cs, 2); end
+    end
+    -- you
+    local nx = X(math.min(sw.hi, math.max(sw.lo, sw.x0)));
+    dl:AddLine({ nx, y1 }, { nx, y2 + ph }, U.col(HUD.good, 0.9), 1.5);
+    dl:AddCircleFilled({ nx, YT(sw.now.time) }, 4, U.col(HUD.good), 12);
+    dl:AddCircleFilled({ nx, YS(sw.now.swings) }, 4, U.col(HUD.good), 12);
+    local youl = ('%s %s'):format(T.which == 'best' and 'best set' or 'you', (sw.x0 % 1 == 0) and tostring(sw.x0) or ('%.2f'):format(sw.x0));
+    U.text(nx + 4, y2 + ph - lh - 2, HUD.good, youl, 0.8);
+
+    -- hover: the values at that point
+    local okm, mx, my = pcall(imgui.GetMousePos);
+    if okm and type(mx) == 'number' and U.mouse_over(ax, y1, aw, y2 + ph - y1) then
+        local v = sw.lo + (mx - ax) / aw * (sw.hi - sw.lo);
+        local best_p, bd = nil, math.huge;
+        for _, p in ipairs(pts) do local d = math.abs(p.x - v); if d < bd then best_p, bd = p, d; end end
+        if best_p then
+            local hx = X(best_p.x);
+            dl:AddLine({ hx, y1 }, { hx, y2 + ph }, U.col(HUD.text, 0.35), 1);
+            imgui.SetTooltip(('%s %s\n%.1f s to 1000 TP (%.1f rounds of %.2f s)\n%d landed swings  (%d TP a swing)'):format(
+                sw.label, (best_p.x % 1 == 0) and tostring(best_p.x) or ('%.2f'):format(best_p.x),
+                best_p.time, best_p.rounds, best_p.seconds, best_p.swings, best_p.tp_hit));
+        end
+    end
+    cy = y2 + ph + 4 + lh * 2 + 6;
+
+    -- the tier you are in: what is wasted, what the next tier costs
+    local cur_t, nxt, prv;
+    for i, t in ipairs(sw.tiers) do
+        if sw.x0 >= t.from - 1e-9 and sw.x0 <= t.to + sw.step - 1e-9 then cur_t, nxt, prv = t, sw.tiers[i + 1], sw.tiers[i - 1]; end
+    end
+    local function fmt(v) return (v % 1 == 0) and tostring(v) or ('%.2f'):format(v); end
+    local lines = {};
+    if cur_t then
+        local over = sw.x0 - cur_t.from;
+        lines[#lines + 1] = { HUD.text, ('Now: %d swings (this tier is %s %s-%s).'):format(cur_t.swings, sw.label, fmt(cur_t.from), fmt(cur_t.to)) };
+        if prv and over > 1e-9 and prv.swings > cur_t.swings then
+            lines[#lines + 1] = { HUD.warn, ('%s above the tier start: you could drop %s %s and keep %d swings.'):format(fmt(over), fmt(over), sw.label, cur_t.swings) };
+        end
+        if nxt and nxt.swings < cur_t.swings then
+            lines[#lines + 1] = { HUD.good, ('Next tier: %d swings at %s (+%s).'):format(nxt.swings, fmt(nxt.from), fmt(nxt.from - sw.x0)) };
+        elseif nxt and nxt.swings > cur_t.swings then
+            lines[#lines + 1] = { HUD.warn, ('At %s (+%s) it costs a swing: %d swings (lower TP a swing).'):format(fmt(nxt.from), fmt(nxt.from - sw.x0), nxt.swings) };
+        end
+    end
+    if T.stat == 'haste' or T.stat == 'magic' then
+        lines[#lines + 1] = { HUD.muted, 'Haste does not change TP a swing, only how often you swing: no swing tiers, the time falls until the cap.' };
+    end
+    if sw.required_dw then
+        lines[#lines + 1] = { HUD.muted, ('Dual Wield past %d no longer speeds you up, but still lowers TP a swing.'):format(sw.required_dw) };
+    end
+    for _, l in ipairs(lines) do
+        U.text(cx + 4, cy, l[1], l[2], 0.9);
+        cy = cy + lh + 2;
+    end
+    return cy + 10;
+end
+
 local function draw_best(c, x, y, w, h, mode)
     local dl = DL();
     local HUD, VC = U.HUD, U.VC;
@@ -2854,10 +3218,7 @@ local function draw_best(c, x, y, w, h, mode)
     -- only Calculate: the result is advice, you change gear yourself
     local bx = cx + iw;
     local clicked = button('##dpbest_calc_' .. mode, r and 'Recalculate' or 'Calculate', bx, true);
-    if clicked then
-        local cc = U.get_calc and U.get_calc() or c;
-        if best.calculate_all then best.calculate_all(cc, mode); else best.calculate(cc, mode); end
-    end
+    if clicked then run_calc(c, mode, is_ws and 'Calculating the best WS set' or 'Calculating the best TP set'); end
     cy = cy + lh + 22;
 
     -- weaponskill row (both tabs: the TP set needs to know which WS you use too)
@@ -2892,12 +3253,29 @@ local function draw_best(c, x, y, w, h, mode)
         end
         -- granting weapon toggle
         local gx = tx + tw + 14;
-        local gtxt = (P.ws_granted and '[x] ' or '[ ] ') .. 'Weapon grants it (+10%)';
+        -- relic / mythic / empyrean WS: worked out from the weapon (dpam); other WS: your toggle
+        local kind = ctx and ctx.ws_kind or nil;
+        local gtxt, gcol;
+        if kind == 'relic' then
+            if ctx.ws_blocked then gtxt, gcol = 'Relic WS: needs its relic weapon equipped', HUD.warn;
+            else gtxt, gcol = 'Relic WS with its relic: +10%', HUD.subtext; end
+        elseif kind ~= nil then
+            local k = kind:sub(1, 1):upper() .. kind:sub(2);
+            if ctx.ws_granted then gtxt = k .. ' WS with its weapon: +10%';
+            else gtxt = k .. ' WS (quest): +10% only with its weapon'; end
+            gcol = HUD.subtext;
+        else
+            gtxt = (P.ws_granted and '[x] ' or '[ ] ') .. 'Weapon grants it (+10%)';
+        end
         local gw = U.text_w(gtxt) + 12;
         local gclk, ghov = U.hit('##dpbest_wsgrant_' .. mode, gx, cy, gw, bh);
-        U.text(gx + 6, cy + 6, ghov and HUD.text or HUD.subtext, gtxt);
-        if ghov then imgui.SetTooltip('CatsEyeXI: a weapon that grants a weaponskill (relic, mythic, empyrean, ...)\nadds +10% to that weaponskill\'s damage.'); end
-        if gclk then P.ws_granted = not P.ws_granted; best.states.ws.result = nil; end
+        U.text(gx + 6, cy + 6, gcol or (ghov and HUD.text or HUD.subtext), gtxt);
+        if ghov then imgui.SetTooltip('CatsEyeXI:\n'
+            .. '- Relic weaponskills need the relic weapon equipped (the weapon search only offers it).\n'
+            .. '- Mythic / empyrean weaponskills can be learned by quest and used with any weapon of the\n'
+            .. '  type; with the mythic / empyrean weapon itself they do +10% damage.\n'
+            .. 'These are worked out from the weapon. For any other WS a weapon grants, tick the box.'); end
+        if gclk and kind == nil then P.ws_granted = not P.ws_granted; best.states.ws.result = nil; end
         cy = cy + bh + 8;
 
         -- food row
@@ -2947,46 +3325,7 @@ local function draw_best(c, x, y, w, h, mode)
             local my_lv = 75;
             pcall(function() my_lv = AshitaCore:GetMemoryManager():GetPlayer():GetMainJobLevel() or 75; end);
             if P.plan_level then my_lv = P.plan_level; end
-            local ex = wx;
-            U.text(ex, cy + 6, HUD.subtext, 'Lv');
-            ex = ex + U.text_w('Lv') + 6;
-            local lv_now = P.enemy_lv or my_lv;
-            ui.enemy_lv_buf = ui.enemy_lv_buf or { tostring(lv_now) };
-            if not ui.enemy_lv_edit and tonumber(ui.enemy_lv_buf[1]) ~= lv_now then ui.enemy_lv_buf[1] = tostring(lv_now); end
-            local ox, oy = imgui.GetCursorScreenPos();
-            imgui.SetCursorScreenPos({ ex, cy });
-            imgui.PushStyleColor(ImGuiCol_FrameBg, U.VC.bg);
-            imgui.PushStyleVar(ImGuiStyleVar_FramePadding, { 10, math.floor((bh - lh) * 0.5) });
-            imgui.PushStyleVar(ImGuiStyleVar_FrameRounding, 6);
-            imgui.PushItemWidth(Z(50));
-            imgui.InputText('##dpbest_enemy_lv', ui.enemy_lv_buf, 4);
-            ui.enemy_lv_edit = imgui.IsItemActive();
-            imgui.PopItemWidth();
-            imgui.PopStyleVar(2);
-            imgui.PopStyleColor(1);
-            imgui.SetCursorScreenPos({ ox, oy });
-            if U.mouse_over(ex, cy, Z(50), bh) then
-                imgui.SetTooltip(('Enemy level, 1-150 (blank or your level = same as you, %d).'):format(my_lv));
-            end
-            if not ui.enemy_lv_edit then
-                local v = tonumber(ui.enemy_lv_buf[1]);
-                if v ~= nil then
-                    v = math.max(1, math.min(150, math.floor(v)));
-                    local want = (v ~= my_lv) and v or nil;
-                    if want ~= P.enemy_lv then P.enemy_lv = want; clear_results(); end
-                elseif ui.enemy_lv_buf[1] == '' and P.enemy_lv ~= nil then
-                    P.enemy_lv = nil; clear_results();
-                end
-            end
-            ex = ex + Z(50) + 8;
-            local kind_name = 'Normal';
-            for _, k in ipairs(best.ENEMY_KINDS or {}) do if k.k == (P.enemy_kind or 'normal') then kind_name = k.n; end end
-            styled_combo('##dpbest_enemy_kind', ex, cy, Z(210), bh, kind_name, function()
-                for _, k in ipairs(best.ENEMY_KINDS or {}) do
-                    if imgui.Selectable(k.n .. '##ek' .. k.k, (P.enemy_kind or 'normal') == k.k) then P.enemy_kind = k.k; clear_results(); end
-                end
-            end);
-            ex = ex + Z(210) + 14;
+            local ex = enemy_lv_kind(wx, cy, bh, 'best');
             local est = best.enemy_estimate and best.enemy_estimate(P.enemy_lv or my_lv, P.enemy_kind) or nil;
             local manual = P.eva ~= nil or P.def ~= nil or P.vit ~= nil;
             if est then
@@ -3346,6 +3685,47 @@ local function draw_best(c, x, y, w, h, mode)
         U.text(tx + 12, cy + 12 + lh, t[3], t[2], (#t[2] > 9) and 1.0 or 1.45);
     end
     cy = cy + th + 12;
+    -- TP build: swings and time to 1000 TP (landed swings; a miss gives no TP)
+    if not is_ws and cur.swings_1k ~= nil and bst.swings_1k ~= nil and bst.swings_1k_avg ~= nil and cur.swings_1k_avg ~= nil then
+        -- base: every swing lands, one swing a hand a round. average: misses, Double /
+        -- Triple / Quad Attack and multi-hit weapons included.
+        local function pair(f, a, b) return (f .. ' > ' .. f):format(a or 0, b or 0); end
+        local rows2 = {
+            { 'TP per round', pair('%.0f', cur.base_tp_round, bst.base_tp_round), pair('%.0f', cur.tp_round, bst.tp_round),
+                ('TP a swing: %.0f > %.0f'):format(cur.tp_hit or 0, bst.tp_hit or 0) },
+            { 'Swings to 1000 TP', pair('%d', cur.swings_1k, bst.swings_1k), pair('%.1f', cur.swings_1k_avg, bst.swings_1k_avg),
+                'Base: landed swings needed (a miss gives no TP).\nAverage: the swings you make, misses and extra swings included.' },
+            { 'Swings to 1000 after WS', pair('%d', cur.swings_1k_ws, bst.swings_1k_ws), pair('%.1f', cur.swings_1k_ws_avg, bst.swings_1k_ws_avg),
+                ('Starting from the TP the weaponskill gives back: %.0f > %.0f TP'):format(cur.ws_return or 0, bst.ws_return or 0) },
+            { 'Time to 1000 TP', pair('%.1fs', cur.base_time_1k, bst.base_time_1k), pair('%.1fs', cur.time_1k, bst.time_1k),
+                ('Rounds - base: %d > %d   average: %.1f > %.1f   (a round: %.2fs > %.2fs)'):format(cur.base_rounds_1k or 0, bst.base_rounds_1k or 0,
+                    cur.rounds_1k or 0, bst.rounds_1k or 0, cur.seconds or 0, bst.seconds or 0) },
+            { 'Time to 1000 after WS', pair('%.1fs', cur.base_time_1k_ws, bst.base_time_1k_ws), pair('%.1fs', cur.time_1k_ws, bst.time_1k_ws),
+                ('Rounds - base: %d > %d   average: %.1f > %.1f'):format(cur.base_rounds_1k_ws or 0, bst.base_rounds_1k_ws or 0,
+                    cur.rounds_1k_ws or 0, bst.rounds_1k_ws or 0) },
+        };
+        local rh2 = lh + 6;
+        local ch = rh2 * (#rows2 + 1) + lh + 22;
+        U.card_bg(cx, cy, iw, ch, nil);
+        local c1, c2, c3 = cx + 14, cx + iw * 0.34, cx + iw * 0.64;
+        local yy = cy + 8;
+        U.text(c1, yy, HUD.muted, ('TP BUILD  (%s > %s)'):format(lab_a:lower(), lab_b:lower()), 0.85);
+        U.text(c2, yy, HUD.muted, 'BASE', 0.85);
+        U.text(c3, yy, HUD.muted, 'AVERAGE', 0.85);
+        if U.mouse_over(c2, yy, c3 - c2, lh) then imgui.SetTooltip('Every swing lands, one swing per hand a round, no extra swings.'); end
+        if U.mouse_over(c3, yy, cx + iw - c3, lh) then imgui.SetTooltip('Your hit rate, and any Double / Triple / Quad Attack and multi-hit weapon swings.'); end
+        yy = yy + rh2;
+        for _, rw in ipairs(rows2) do
+            U.text(c1, yy, HUD.subtext, rw[1]);
+            U.text(c2, yy, HUD.text, rw[2]);
+            U.text(c3, yy, HUD.tp or HUD.text, rw[3]);
+            if U.mouse_over(cx, yy - 2, iw, rh2) then imgui.SetTooltip(rw[4]); end
+            yy = yy + rh2;
+        end
+        U.text(c1, yy + 2, HUD.faint, 'Average includes misses and any Double / Triple / Quad Attack and multi-hit swings. Base: every swing lands, one swing per hand.', 0.8);
+        cy = cy + ch + 12;
+        cy = draw_tp_chart(r, cx, cy, iw);
+    end
 
     -- slot table
     local rh = lh + 5;
@@ -3447,6 +3827,13 @@ local function draw_best(c, x, y, w, h, mode)
             rows[#rows + 1] = { 'Hit chance (off hand)', ('%.0f%%  (ACC %d)'):format(cur.hit_sub * 100, cur.acc_sub or 0), ('%.0f%%  (ACC %d)'):format(bst.hit_sub * 100, bst.acc_sub or 0) };
         end
         rows[#rows + 1] = { 'Weaponskill every', ('%d rounds'):format(cur.rounds), ('%d rounds'):format(bst.rounds) };
+        -- where the damage comes from: one WS cycle = the rounds of white damage + the WS
+        local function split(e)
+            local wsd = (e.cycle or 0) > 0 and (e.ws_dmg or 0) / e.cycle or 0;
+            local sh = (e.dps or 0) > 0 and wsd / e.dps or 0;
+            return ('WS %.0f%% (%.1f)  melee %.0f%% (%.1f)'):format(sh * 100, wsd, (1 - sh) * 100, (e.dps or 0) - wsd);
+        end
+        rows[#rows + 1] = { 'Damage from', split(cur), split(bst) };
         if ctx.ws_fixed then
             rows.note = ('WS: %s at %d TP, %.0f damage (from your %s).'):format(ctx.ws_name, ctx.ws_tp, ctx.ws_fixed, ctx.ws_fixed_from or 'gear');
         else
@@ -3499,6 +3886,9 @@ local function draw_best(c, x, y, w, h, mode)
             for _, x in ipairs(keep) do parts[#parts + 1] = ('%d: %.0f%%'):format(x.rounds, x.pct); end
             l2 = ('Rounds per WS (best set) %s  (averages say %d)  \194\183  TP at WS %.0f  \194\183  TP after WS %.0f  \194\183  %.2f WS/min'):format(
                 table.concat(parts, '  '), bst.rounds, sim.best.avg_ws_tp, sim.best.avg_ws_return or 0, sim.best.ws_per_min);
+            if sim.cur.ws_share and sim.best.ws_share then
+                l1 = l1 .. ('  \194\183  damage from WS: now %.0f%% > best %.0f%% (rest melee)'):format(sim.cur.ws_share * 100, sim.best.ws_share * 100);
+            end
             tip = 'One long fight, cut into one-minute windows. Every round is rolled: hits, crits,\n'
                 .. 'Double/Triple/Quad Attack, TP per landed hit, and a weaponskill as soon as you reach\n'
                 .. ('%d TP (rolled the same way). pDIF follows LandSandBoat (random range, 1.00 spike, 1.00-1.05).\n'):format(ctx.ws_tp or 1000)
@@ -3932,11 +4322,21 @@ local function sim_run(c)
     local SM = ui.sim;
     local cfgs, errs = {}, {};
     SM.found = {};
+    local stage = best.stage or function() end;
+    local nsearch = 0;
+    for _, cf in ipairs(SM.cfgs) do
+        if SIM_FOUND_LABEL[cf.tp] ~= nil or SIM_FOUND_LABEL[cf.wss] ~= nil then nsearch = nsearch + 1; end
+    end
+    local search_part = nsearch > 0 and 0.85 or 0;   -- the set searches are most of the work
+    local done_search = 0;
     for i, cf in ipairs(SM.cfgs) do
         local lv, kind = sim_enemy(cf);
         local tp, e1, ws, e2;
         local want_tp, want_ws = SIM_FOUND_LABEL[cf.tp] ~= nil, SIM_FOUND_LABEL[cf.wss] ~= nil;
         if want_tp or want_ws then
+            stage(search_part * done_search / nsearch, search_part * (done_search + 1) / nsearch,
+                ('Setup %d (%s): finding its best sets'):format(i, tostring(cf.name or i)));
+            done_search = done_search + 1;
             -- the Best tabs' search, under this configuration's conditions
             local full = cf.tp == 'cfg_all' or cf.wss == 'cfg_all';
             local fr, ferr = best.calc_config_sets(c, { buffs = cf.buffs, food = cf.food, ws = cf.ws, ws_tp = cf.ws_tp, lv = lv, kind = kind }, full);
@@ -3971,6 +4371,7 @@ local function sim_run(c)
         end
     end
     local t0 = os.clock();
+    stage(search_part, 1, 'Simulating the fights');
     local res = best.sim_configs(c, cfgs);
     for i, e in pairs(errs) do res[i] = { error = e }; end
     for i, f in pairs(SM.found) do
@@ -4009,10 +4410,13 @@ draw_simulate = function(c, x, y, w, h)
     local bx = cx + iw;
     local clk, bw = button('##dpsim_run', SM.res and 'Simulate again' or 'Simulate', bx, SM.res == nil or SM.res_ver ~= SM.ver,
         'Run every configuration (' .. SM.minutes .. ' minutes of fighting each).');
-    if clk then
+    if clk and not (best.busy and best.busy()) then
         local cc = U.get_calc and U.get_calc() or c;
-        local ok, err = pcall(sim_run, cc);
-        if not ok then SM.res, SM.err = nil, tostring(err); else SM.err = nil; end
+        local function work()
+            local ok, err = pcall(sim_run, cc);
+            if not ok then SM.res, SM.err = nil, tostring(err); else SM.err = nil; end
+        end
+        if best.start_job then best.start_job('Simulating ' .. #SM.cfgs .. ' setups', work); else work(); end
     end
     bx = bx - bw - 10;
     local mk, mw = button('##dpsim_min', SM.minutes .. ' min', bx, false, 'How long each setup fights (click: change). Longer = steadier numbers.');
@@ -4279,8 +4683,23 @@ draw_simulate = function(c, x, y, w, h)
         { 'Weaponskill', nil, function(r) return ('%s @ %d'):format(tostring(r.ws_name or '?'), r.ws_tp or 1000); end },
         { 'WS damage', 'Average damage of one weaponskill in the WS set.', function(r) return ('%.0f'):format(r.ws.ws_dmg or 0); end },
         { 'WS per minute', nil, function(r) return ('%.2f'):format(r.sim.ws_per_min or 0); end },
+        { 'Damage from WS', 'Share of all your damage that came from weaponskills, and its DPS.', function(r)
+            local sh = r.sim.ws_share or 0;
+            return ('%.0f%%  (%.1f dps)'):format(sh * 100, (r.sim.mean or 0) * sh); end },
+        { 'Damage from melee', 'Share of all your damage from white damage (your auto-attack swings,\nDouble / Triple / Quad Attack included), and its DPS.', function(r)
+            local sh = 1 - (r.sim.ws_share or 0);
+            return ('%.0f%%  (%.1f dps)'):format(sh * 100, (r.sim.mean or 0) * sh); end },
         { 'TP at WS', 'Average TP when the weaponskill goes off (the last round overshoots).', function(r) return ('%.0f'):format(r.sim.avg_ws_tp or 0); end },
-        { 'TP per round', nil, function(r) return ('%.0f'):format(r.tp.tp_round or 0); end },
+        { 'TP per round', 'Base: every swing lands, one swing per hand.\nAverage: misses, Double / Triple / Quad Attack and multi-hit swings included.', function(r)
+            return ('%.0f base  %.0f avg'):format(r.tp.base_tp_round or 0, r.tp.tp_round or 0); end },
+        { 'Swings to 1000 TP', 'Base: landed swings needed (a miss gives no TP).\nAverage: the swings you make, misses and Double / Triple / Quad Attack and multi-hit swings included.', function(r)
+            return ('%d base  %.1f avg'):format(r.tp.swings_1k or 0, r.tp.swings_1k_avg or 0); end },
+        { 'Swings after WS', 'To 1000 TP again after a weaponskill, starting from the TP the WS gives back.\nBase: landed swings needed. Average: misses and extra swings included.', function(r)
+            return ('%d base  %.1f avg'):format(r.tp.swings_1k_ws or 0, r.tp.swings_1k_ws_avg or 0); end },
+        { 'Time to 1000 TP', 'Base: every swing lands, one swing per hand.\nAverage: misses, Double / Triple / Quad Attack and multi-hit swings included.', function(r)
+            return ('%.1fs base  %.1fs avg'):format(r.tp.base_time_1k or 0, r.tp.time_1k or 0); end },
+        { 'Time after WS', 'To 1000 TP again after a weaponskill (from the TP it gives back).\nBase: every swing lands. Average: misses and extra swings included.', function(r)
+            return ('%.1fs base  %.1fs avg'):format(r.tp.base_time_1k_ws or 0, r.tp.time_1k_ws or 0); end },
         { 'Hit rate', 'Melee hit chance (main hand / off hand).', function(r)
             local t = ('%.0f%%'):format((r.tp.hit or 0) * 100);
             if r.tp.hit_sub then t = t .. (' / %.0f%%'):format(r.tp.hit_sub * 100); end
@@ -4362,7 +4781,9 @@ draw_simulate = function(c, x, y, w, h)
         end
     end
     cy = cy + bh + 8;
-    U.text(cx, cy, HUD.faint, ('%d minutes each, %.0f ms.  Aftermath is not counted here.  LSB formulas; numbers are estimates.'):format(SM.minutes, SM.ms or 0));
+    U.text(cx, cy, HUD.faint, 'Swings / time / TP per round: average includes misses and any Double / Triple / Quad Attack and multi-hit swings. Base: every swing lands, one swing per hand.');
+    cy = cy + lh + 4;
+    U.text(cx, cy, HUD.faint, ('%d minutes each, %.1f s.  Aftermath is not counted here.  LSB formulas; numbers are estimates.'):format(SM.minutes, (SM.ms or 0) / 1000));
     ui.best_bottom = cy + lh;
 end
 
@@ -4397,11 +4818,7 @@ local function draw_upgrades(c, x, y, w, h)
     local r = best.states[mode].result;
     local bx = cx + iw;
     local clk, bw = button('##dpup_calc', r and 'Recalculate' or 'Calculate', bx, false);
-    if clk then
-        local cc = U.get_calc and U.get_calc() or c;
-        if best.calculate_all then best.calculate_all(cc, mode); else best.calculate(cc, mode); end
-        r = best.states[mode].result;
-    end
+    if clk then run_calc(c, mode, 'Calculating upgrades'); end
     bx = bx - bw - 16;
     local k2, w2 = button('##dpup_ws', 'WS set', bx, is_ws);
     if k2 then ui.up_mode = 'ws'; end

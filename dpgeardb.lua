@@ -75,7 +75,11 @@ end
 function M.weapon(skill, damage, delay, id, name, desc)
     if (skill or 0) < 1 or (skill or 0) > 12 or (delay or 0) <= 0 then return nil; end
     local h2h = skill == 1;
-    if h2h and delay < 300 then delay = delay + 480; end
+    -- Client item data lists hand-to-hand delay as (real delay - 240): Shlng. Baghnakhs 291 = 531,
+    -- Trainee Scissors 306 = 546. Real h2h delays (server / wiki) are all 480 or more.
+    -- The client also lists hand-to-hand damage +3 (Shlng. 24 = 21): /dpstp checkdata found
+    -- every one of 187 H2H weapons 240 / 3 off. A delay under 480 means client numbers.
+    if h2h and delay < 480 then delay = delay + 240; damage = math.max(0, (damage or 0) - 3); end
     return { skill = skill, damage = damage or 0, delay = delay, h2h = h2h, two_handed = M.TWO_HANDED[skill] == true,
         oax = M.oax_max(id, name, desc) };
 end
@@ -110,7 +114,11 @@ local SKIP = { 'latent', 'set:', 'set bonus', 'pet:', 'avatar:', 'wyvern:', 'aut
     'when ', 'while ', 'vs. ', 'nighttime', 'daytime', 'weather', 'if ', 'dynamis:', 'enchantment:' };
 function M.extra_stats(text)
     local st = { haste = 0, store_tp = 0, dual_wield = 0, martial_arts = 0 };
-    for raw in ((text or '') .. '\n'):gmatch('([^\n]*)\n') do
+    -- a latent effect's stats follow its header on the next lines: stop at the header
+    text = text or '';
+    local lat_at = text:lower():find('latent', 1, true);
+    if lat_at then text = text:sub(1, lat_at - 1); end
+    for raw in (text .. '\n'):gmatch('([^\n]*)\n') do
         local l = raw:lower();
         local skip = false;
         for _, k in ipairs(SKIP) do if l:find(k, 1, true) then skip = true; break; end end
@@ -180,10 +188,20 @@ function M.build(opts)
                 ok = ok and c.race_ok ~= false;
                 wiki_ids[c.id] = true;
             end
-            local w = e.k and M.weapon(e.k, e.d, e.y, c and c.id or nil, e.n, e.b) or nil;
+            -- weapon damage / delay: the server's when it has them (the wiki's are often retail's)
+            local svw = (c ~= nil and opts.server ~= nil) and opts.server[c.id] or nil;
+            local w = e.k and M.weapon(e.k, (svw and svw.d) or e.d, (svw and svw.y) or e.y, c and c.id or nil, e.n, e.b) or nil;
             if e.k and (w == nil or not opts.weapons) then ok = false; end
             if ok then
                 local st = M.wiki_stats(e, opts.parse, keys);
+                -- the server has this item: its numbers, plus the wiki's augments (if any)
+                local sv = (c ~= nil and opts.server ~= nil) and opts.server[c.id] or nil;
+                if sv ~= nil then
+                    local aug = e.a and M.wiki_stats({ b = e.a }, opts.parse, keys) or nil;
+                    st = {};
+                    for _, k in ipairs(keys) do st[k] = (tonumber(sv[k]) or 0) + (aug and aug[k] or 0); end
+                    st._lat, st._set = sv.lat, sv.set;
+                end
                 if w ~= nil or relevant(st, keys) then
                     if w ~= nil then w.id, w.name = c and c.id or nil, e.n; end
                     out[#out + 1] = {

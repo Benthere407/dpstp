@@ -430,6 +430,23 @@ local function extract_haste_from_text(s)
     local t = s:lower();
     local best = 0;
 
+    -- Only the item's own haste: stop at a latent / set bonus header ("Set Bonus: Haste+5%"
+    -- is the whole set's, counted once from the server's set table), and skip pet /
+    -- conditional lines.
+    for _, cut in ipairs({ 'latent', 'set bonus', 'set:' }) do
+        local at = t:find(cut, 1, true);
+        if at then t = t:sub(1, at - 1); end
+    end
+    local kept = {};
+    for line in (t .. '\n'):gmatch('([^\r\n]*)[\r\n]') do
+        local skip = false;
+        for _, w in ipairs({ 'pet:', 'avatar:', 'wyvern:', 'automaton:', 'luopan:', 'during', 'when ', 'while ', 'if ', 'enchantment:', 'magic haste' }) do
+            if line:find(w, 1, true) then skip = true; break; end
+        end
+        if not skip then kept[#kept + 1] = line; end
+    end
+    t = table.concat(kept, '\n');
+
     -- Common FFXI forms:
     --   Haste+5%
     --   Haste +5%
@@ -1180,8 +1197,11 @@ end
 local function get_item_haste(res)
     if res == nil then return 0; end
 
-    -- Server item data first (exact, includes negative haste on heavy armour).
+    -- CatsEyeXI server stats first (every listed item: a missing stat is 0), then
+    -- LSB item data (exact, includes negative haste on heavy armour), then the text.
     local hid = tonumber(res.Id) or 0;
+    local sv = dpbest and dpbest.server_stats and dpbest.server_stats[hid] or nil;
+    if sv ~= nil then return tonumber(sv.haste) or 0; end
     if lsb_gear_haste_items[hid] ~= nil then
         return lsb_gear_haste_items[hid] / 100;
     end
@@ -1240,6 +1260,28 @@ local function detect_gear_haste()
                     aug_haste = aug_haste,
                     augments = augments,
                 });
+            end
+        end
+    end
+
+    -- set bonuses (server set table): once per set, by how many pieces are worn
+    local SV = dpbest and dpbest.server_stats or nil;
+    if SV ~= nil and SV.SETS ~= nil then
+        local count = {};
+        for slot = 0, 15 do
+            local _, res = get_equipped_item(slot);
+            local sv = res and SV[tonumber(res.Id) or 0] or nil;
+            if sv and sv.set then count[sv.set] = (count[sv.set] or 0) + 1; end
+        end
+        for set, n in pairs(count) do
+            local d = SV.SETS[set];
+            local hb = d and d.b and d.b.haste or nil;
+            if hb and n >= d.min then
+                local h = hb[math.min(n - d.min + 1, #hb)] or 0;
+                if h ~= 0 then
+                    total = total + h;
+                    table.insert(pieces, { id = 0, name = ('Set bonus (%d pieces)'):format(n), haste = h, base_haste = h, aug_haste = 0, augments = {} });
+                end
             end
         end
     end
@@ -1421,15 +1463,22 @@ local function get_weapon_info(slot)
 
     local skill = tonumber(res.Skill or 0) or 0;
     local h2h = (skill == EX.SKILL_H2H);
-    -- Hand-to-hand weapons are listed as "+N" over the 480 fist delay; LSB's
-    -- item table (and most clients) carry the full delay. Guard both forms.
-    if h2h and delay < 300 then delay = delay + 480; end
+    -- Prefer the server's delay; the client lists hand-to-hand delay as (real - 240).
+    local sv = dpbest and dpbest.server_stats and dpbest.server_stats[res.Id or 0] or nil;
+    local client_h2h = h2h and (sv == nil or tonumber(sv.y) == nil) and delay < 480;
+    if sv and tonumber(sv.y) then delay = tonumber(sv.y);
+    elseif client_h2h then delay = delay + 240; end
+    -- damage: the server's; the client lists hand-to-hand damage +3 (the fists' own +3,
+    -- which LSB adds per hit - see dpbest main_dmg)
+    local damage = tonumber(res.Damage or 0) or 0;
+    if sv and tonumber(sv.d) then damage = tonumber(sv.d);
+    elseif h2h then damage = math.max(0, damage - 3); end
 
     return {
         id    = res.Id or 0,
         name  = name,
         delay = delay,
-        damage = tonumber(res.Damage or 0) or 0,
+        damage = damage,
         skill = skill,
         h2h   = h2h,
         two_handed = EX.TWO_HANDED_SKILLS[skill] == true,
@@ -3656,6 +3705,70 @@ ashita.events.register('command', 'command_cb', function (e)
         return;
     end
 
+    -- /dpstp checkdata: the client's item data vs the CatsEyeXI server stats (dpsrvstats),
+    -- for every item the server list has. Reads local data only; writes checkdata.log.
+    if cmd == 'checkdata' then
+        local SV = dpbest and dpbest.server_stats or nil;
+        if SV == nil then
+            print(chat.header(addon.name):append(chat.error('Server stats (dpsrvstats.lua) are not loaded.')));
+            return;
+        end
+        local rm = AshitaCore:GetResourceManager();
+        local lines, n, nw = {}, 0, 0;
+        local wbad, hbad, sbad = 0, 0, 0;
+        local h2h_off = {};   -- server delay - client delay, hand-to-hand
+        for id, sv in pairs(SV) do
+            if type(id) == 'number' and type(sv) == 'table' then
+                local res = rm:GetItemById(id);
+                if res ~= nil then
+                    n = n + 1;
+                    local name = get_resource_text(res, 'Name');
+                    local cd, cy = tonumber(res.Damage) or 0, tonumber(res.Delay) or 0;
+                    local skill = tonumber(res.Skill) or 0;
+                    if sv.y ~= nil and cy > 0 then
+                        nw = nw + 1;
+                        local conv, convd = cy, cd;
+                        if skill == EX.SKILL_H2H then
+                            local k = ('delay %+d, damage %+d'):format(sv.y - cy, (sv.d or cd) - cd);
+                            h2h_off[k] = (h2h_off[k] or 0) + 1;
+                            if conv < 480 then conv, convd = conv + 240, math.max(0, cd - 3); end
+                        end
+                        if conv ~= sv.y or (sv.d ~= nil and convd ~= sv.d) then
+                            wbad = wbad + 1;
+                            lines[#lines + 1] = ('WEAPON %d %s (skill %d): client %d/%d (as read %d/%d), server %s/%s'):format(
+                                id, name, skill, cd, cy, convd, conv, tostring(sv.d), tostring(sv.y));
+                        end
+                    end
+                    local desc = get_resource_text(res, 'Description');
+                    local th = extract_haste_from_text(desc);
+                    if th ~= (tonumber(sv.haste) or 0) then
+                        hbad = hbad + 1;
+                        lines[#lines + 1] = ('HASTE %d %s: text %d%%, server %d%%'):format(id, name, th, tonumber(sv.haste) or 0);
+                    end
+                    local ts = 0;
+                    for v in desc:lower():gmatch('store%s*tp"?%s*([%+%-]%d+)') do ts = ts + tonumber(v); end
+                    if ts ~= (tonumber(sv.store_tp) or 0) then
+                        sbad = sbad + 1;
+                        lines[#lines + 1] = ('STORE TP %d %s: text %d, server %d'):format(id, name, ts, tonumber(sv.store_tp) or 0);
+                    end
+                end
+            end
+        end
+        table.sort(lines);
+        local offs = {};
+        for k, c in pairs(h2h_off) do offs[#offs + 1] = ('%s: %d'):format(k, c); end
+        table.sort(offs);
+        table.insert(lines, 1, ('%d items checked (%d weapons). Weapon damage/delay differ: %d. Haste text differs: %d. Store TP text differs: %d.'):format(n, nw, wbad, hbad, sbad));
+        table.insert(lines, 2, 'Hand-to-hand, server minus client (count): ' .. table.concat(offs, ', '));
+        table.insert(lines, 3, 'The calculations use the server numbers wherever they exist; text only for items the server list lacks.');
+        local path = addon_dir() .. 'checkdata.log';
+        local f = io.open(path, 'w');
+        if f then f:write(table.concat(lines, '\n'), '\n'); f:close(); end
+        for i = 1, 2 do print(chat.header(addon.name):append(chat.message(lines[i]))); end
+        print(chat.header(addon.name):append(chat.message('Full list: ' .. path)));
+        return;
+    end
+
     if cmd == 'formula' then
         local arg = args[3] and args[3]:lower() or nil;
         if arg == 'retail' or arg == 'era' or arg == 'auto' then
@@ -3809,6 +3922,10 @@ ashita.events.register('command', 'command_cb', function (e)
             return;
         end
         dpstp_open_tab(mode == 'ws' and 'best_ws' or 'best_tp');
+        if dpbest.busy and dpbest.busy() then
+            print(chat.header(addon.name):append(chat.error('A calculation is already running: wait for it (or press Cancel).')));
+            return;
+        end
         local r = (dpbest.calculate_all or dpbest.calculate)(get_calculation(true), mode);
         if r == nil then
             print(chat.header(addon.name):append(chat.error(dpbest.states[mode].error or 'Could not calculate.')));
@@ -4737,7 +4854,7 @@ function EX.gear_db(env)
     end
     return EX.geardb.build({
         job = env.job, level = level, mode = dpbest.params.gear_mode, keys = dpbest.KEYS,
-        parse = dpbest.parse_description, client = client, owned = owned, weapons = true,
+        parse = dpbest.parse_description, client = client, owned = owned, weapons = true, server = dpbest.server_stats,
     });
 end
 
@@ -4850,7 +4967,8 @@ local function best_gather()
             if item ~= nil and res ~= nil then
                 local w = nil;
                 if EX.geardb and bit.band(tonumber(e.slots) or 0, 0x3) ~= 0 then
-                    w = EX.geardb.weapon(tonumber(res.Skill) or 0, tonumber(res.Damage) or 0, tonumber(res.Delay) or 0,
+                    local sv = dpbest and dpbest.server_stats and dpbest.server_stats[e.id] or nil;
+                    w = EX.geardb.weapon(tonumber(res.Skill) or 0, (sv and sv.d) or tonumber(res.Damage) or 0, (sv and sv.y) or tonumber(res.Delay) or 0,
                         e.id, e.name, get_resource_text(res, 'Description'));
                     if w ~= nil then w.id, w.name = e.id, e.name; end
                 end
@@ -5013,6 +5131,27 @@ dpstp_open_tab = function(tab)
     if dpequip then dpequip.set_tab(tab); end
 end
 
+-- Calculate / Simulate running in the background (dpbest.start_job): a progress bar
+-- in place of the tabs until it is done (the tabs would show half-made results).
+local function draw_busy()
+    local J = dpbest.job();
+    if J == nil then return; end
+    local wx, wy = imgui.GetWindowPos();
+    local ww, wh = imgui.GetWindowSize();
+    local bw = math.min(520, ww - 60);
+    imgui.SetCursorScreenPos({ wx + (ww - bw) * 0.5, wy + math.max(40, wh * 0.35) });
+    imgui.BeginGroup();
+    imgui.Text(('%s...'):format(J.label or 'Working'));
+    imgui.TextDisabled(J.text ~= '' and J.text or ' ');
+    imgui.ProgressBar(math.min(1, J.frac or 0), { bw, 18 }, ('%.0f%%'):format(math.min(1, J.frac or 0) * 100));
+    local el = os.clock() - J.t0;
+    imgui.TextDisabled(('%.1f s  (%.0f%% of that was this addon working; the game keeps running)'):format(el,
+        el > 0 and math.min(100, (J.work or 0) / el * 100) or 0));
+    if J.cancel then imgui.TextDisabled('Cancelling...');
+    elseif imgui.Button('Cancel##dpstp_busy_cancel') then dpbest.cancel_job(); end
+    imgui.EndGroup();
+end
+
 ashita.events.register('d3d_present', 'present_cb', function ()
     update_ws_return();
     if dpbest ~= nil then dpbest.tick(); end
@@ -5021,7 +5160,8 @@ ashita.events.register('d3d_present', 'present_cb', function ()
     local player = AshitaCore:GetMemoryManager():GetPlayer();
     if player == nil or player:GetMainJob() == 0 then return; end
 
-    local c = get_calculation();
+    local busy = dpbest ~= nil and dpbest.busy ~= nil and dpbest.busy();
+    local c = (not busy) and get_calculation() or nil;
     local current_tp = get_current_tp();
 
     font_scale = (dpequip ~= nil and dpequip.scale) and dpequip.scale() or 1;
@@ -5043,7 +5183,7 @@ ashita.events.register('d3d_present', 'present_cb', function ()
             local dyn = ui_font ~= nil and ui_font.LegacySize ~= nil and font_pushed;
             dpequip.set_font_dynamic(dyn);
             if not dyn and font_scale ~= 1 then pcall(imgui.SetWindowFontScale, font_scale); end
-            dpequip.render(c, current_tp);
+            if busy then draw_busy(); else dpequip.render(c, current_tp); end
         else
             -- dpequip.lua missing: just the TP numbers
             local wx, wy = imgui.GetWindowPos();

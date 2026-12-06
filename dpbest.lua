@@ -45,6 +45,8 @@ M.oaxn = oaxn;
 local oks, dpsim = pcall(require, 'dpsim');
 if not oks or type(dpsim) ~= 'table' then dpsim = nil; end
 M.dpsim = dpsim;
+-- (dpsim's long loops call this; M.yield is defined further down)
+if dpsim ~= nil then dpsim.yield_hook = function() if M.yield then M.yield(); end end; end
 -- Expected pDIF: LandSandBoat's formula when dpsim.lua is there, else the old ratio cap.
 local function pdif_mean(ratio, skill, crit, critdmg, ldf)
     if dpsim then return dpsim.pdif_mean(ratio, skill, crit, critdmg, ldf); end
@@ -52,6 +54,31 @@ local function pdif_mean(ratio, skill, crit, critdmg, ldf)
     if crit then return math.max(0, math.min(ratio + 1.0 + ldf, 3.0 + ldf)) * (1 + (critdmg or 0) / 100); end
     return math.max(0, math.min(ratio + ldf, 2.0 + ldf));
 end
+-- Main-hand base damage. Hand-to-hand adds the fists' own damage, floor(H2H skill x 0.11) + 3
+-- (LSB attack.cpp m_naturalH2hDamage; weaponskills.lua adds skill x 0.11 + 3 the same way).
+local function main_dmg(ctx)
+    return (ctx.main and ctx.main.damage or 0) + ((ctx.h2h and ctx.h2h_nat) or 0);
+end
+-- fSTR for players (LSB scripts/combat/physical_utilities.lua calculateMeleeStatFactor):
+-- dSTR = STR - enemy VIT, clamped by the main weapon's damage rank, a stepped offset, / 4,
+-- then capped at -rank .. rank + 8. Rank = floor(main weapon damage / 9) (+3 damage for H2H).
+function M.fstr_pc(dstr, rank)
+    rank = math.max(0, rank or 0);
+    local d = math.max((7 + rank * 2) * -2, math.min((14 + rank * 2) * 2, dstr));
+    local f;
+    if d >= 12 then f = d + 4; elseif d >= 6 then f = d + 6; elseif d >= 1 then f = d + 7;
+    elseif d >= -2 then f = d + 8; elseif d >= -7 then f = d + 9; elseif d >= -15 then f = d + 10;
+    elseif d >= -21 then f = d + 12; else f = d + 13; end
+    local lo = (rank == 0) and -1 or -rank;
+    return math.max(lo, math.min(rank + 8, f / 4));
+end
+local function weapon_rank(ctx)
+    local w = ctx.main;
+    if w == nil then return 0; end
+    return math.floor(((w.damage or 0) + (w.h2h and 3 or 0)) / 9);
+end
+local function fstr_ctx(ctx, str, vit) return M.fstr_pc((str or 0) - (vit or 0), weapon_rank(ctx)); end
+
 local FOOD_FLAT = { 'str', 'dex', 'vit', 'agi', 'int', 'mnd', 'chr', 'acc', 'atk', 'store_tp', 'da', 'ta', 'wsd' };
 
 local STATS7 = { 'str', 'dex', 'vit', 'agi', 'int', 'mnd', 'chr' };
@@ -203,6 +230,10 @@ end
 function M.parse_description(desc)
     local st = zero_stats();
     if desc == nil or desc == '' then return st; end
+    -- a latent effect's stats follow its header on the next lines ("Latent Effect (under
+    -- Lv.31):\nAccuracy+50"): stop at the header (M.apply_latents counts latents)
+    local lat_at = desc:lower():find('latent', 1, true);
+    if lat_at then desc = desc:sub(1, lat_at - 1); end
     for raw in (desc .. '\n'):gmatch('([^\r\n]*)[\r\n]') do
         local l = raw:lower();
         local skip = false;
@@ -294,6 +325,56 @@ function M.item_stats(item, res, id)
     return st, aug;
 end
 
+---------------------------------------------------------------------------- background work
+-- Calculate and Simulate run in a coroutine, a slice at a time from the frame
+-- callback (M.tick), so the game keeps drawing instead of freezing. M.yield() inside
+-- the work hands the frame back once the slice is used up; outside a job it does nothing.
+local JOB = nil;
+M.SLICE = 0.012;            -- seconds of work per frame
+local slice_start, ycount = 0, 0;
+function M.busy() return JOB ~= nil; end
+function M.job() return JOB; end
+-- progress: the stage runs from a to b (0..1) of the whole job
+function M.stage(a, b, text)
+    local J = JOB;
+    if J == nil then return; end
+    J.a, J.b, J.frac = a, b, math.max(J.frac or 0, a);
+    if text then J.text = text; end
+end
+function M.yield(sub)
+    local J = JOB;
+    if J == nil or coroutine.running() ~= J.co then return; end
+    if J.cancel then error('Cancelled.', 0); end
+    if sub then J.frac = math.max(J.frac or 0, (J.a or 0) + ((J.b or 1) - (J.a or 0)) * math.min(1, sub)); end
+    if os.clock() - slice_start >= M.SLICE then coroutine.yield(); end
+end
+-- cheap check for hot loops: looks at the clock every 32 calls
+local function maybe_yield()
+    if JOB == nil then return; end
+    ycount = ycount + 1;
+    if ycount >= 32 then ycount = 0; M.yield(); end
+end
+function M.start_job(label, fn, done)
+    if JOB ~= nil then return false; end
+    JOB = { label = label, frac = 0, a = 0, b = 1, text = '', t0 = os.clock(), done = done, work = 0 };
+    JOB.co = coroutine.create(fn);
+    return true;
+end
+function M.cancel_job() if JOB ~= nil then JOB.cancel = true; end end
+function M.tick()
+    local J = JOB;
+    if J == nil then return; end
+    slice_start = os.clock();
+    local ok, err = coroutine.resume(J.co);
+    J.work = J.work + (os.clock() - slice_start);
+    if not ok or coroutine.status(J.co) == 'dead' then
+        JOB = nil;
+        J.secs, J.ok, J.err = os.clock() - J.t0, ok, (not ok) and tostring(err) or nil;
+        M.last_job = J;
+        if J.done then pcall(J.done, ok, err, J); end
+    end
+end
+
 ---------------------------------------------------------------------------- the DPS model
 local function multi_attack_extra(t)
     local qa = clamp((t.qa or 0) / 100, 0, 1);
@@ -378,7 +459,7 @@ local function evaluate(gear, ctx)
     local pdif = pdif_mean(ratio, skill, false, 0, ctx.ldf);
     local cpdif = pdif_mean(ratio, skill, true, gear.critdmg or 0, ctx.ldf);   -- crit damage included
     local dstr = str - ctx.vit;
-    local fstr = clamp(dstr / 4, -8, 15);
+    local fstr = M.fstr_pc(dstr, weapon_rank(ctx));
     local crit = clamp(0.05 + gear.crit / 100, 0, 1);
 
     -- off hand: its own Accuracy / Attack (off-hand skill, STR x 0.5)
@@ -404,7 +485,7 @@ local function evaluate(gear, ctx)
     -- both fists), each on its own; a round is 8 swings at most.
     local extra = multi_attack_extra(gear);
     local extra0 = extra;
-    local main_swing = swing(ctx.main.damage);
+    local main_swing = swing(main_dmg(ctx));
     if am ~= nil then
         -- mythic: a main-hand attack that didn't multi-attack becomes 2 (3) attacks
         if am.occ2 or am.occ3 then
@@ -456,11 +537,22 @@ local function evaluate(gear, ctx)
     local rounds_c = tp_needed / math.max(1, tp_round);
     local rounds = math.ceil(rounds_c - 1e-9);
     -- the WS itself is done in the WS set, so its damage is a constant here
-    local ws_dmg = ctx.ws_fixed or (ctx.ws_hits * swing(ctx.main.damage) * ctx.ws_ftp * (1 + gear.wsd / 100));
+    local ws_dmg = ctx.ws_fixed or (ctx.ws_hits * swing(main_dmg(ctx)) * ctx.ws_ftp * (1 + gear.wsd / 100));
     local cycle = rounds * seconds + ctx.ws_time;
     local dps = (rounds * dmg_round + ws_dmg) / cycle;
     local cycle_c = rounds_c * seconds + ctx.ws_time;
     local dps_c = (rounds_c * dmg_round + ws_dmg) / cycle_c;
+    -- 1000 TP from 0, and from what the WS gives back.
+    --   base:    every swing lands, one swing per hand a round (TP a swing only)
+    --   average: hit rate, Double / Triple / Quad Attack and multi-hit weapons included
+    local hands = (ctx.dual or ctx.h2h) and 2 or 1;
+    local swings_round = (1 + extra) + ((ctx.dual or ctx.h2h) and (1 + extra_s) or 0);
+    local after_ws = math.max(0, 1000 - ws_return);
+    local swings_1k = math.ceil(1000 / math.max(1, tp_hit) - 1e-9);
+    local swings_1k_ws = math.ceil(after_ws / math.max(1, tp_hit) - 1e-9);
+    local rounds_1k = 1000 / math.max(1, tp_round);
+    local rounds_1k_ws = after_ws / math.max(1, tp_round);
+    local base_r_1k, base_r_1k_ws = math.ceil(swings_1k / hands), math.ceil(swings_1k_ws / hands);
 
     return {
         score = dps + dps_c * 0.001,          -- the continuous term only breaks ties
@@ -470,11 +562,16 @@ local function evaluate(gear, ctx)
         round_delay = round_delay, seconds = seconds, dw = dw, required_dw = required_dw,
         total_haste = total_haste, gear_haste = gear.haste, tp_hit = tp_hit, tp_round = tp_round,
         rounds = rounds, stp = stp, dmg_round = dmg_round, cycle = cycle, ws_return = ws_return,
+        swings_1k = swings_1k, swings_1k_ws = swings_1k_ws, rounds_1k_ws = rounds_1k_ws, time_1k_ws = rounds_1k_ws * seconds,
+        rounds_1k = rounds_1k, time_1k = rounds_1k * seconds, swings_round = swings_round,
+        swings_1k_avg = rounds_1k * swings_round, swings_1k_ws_avg = rounds_1k_ws * swings_round,
+        base_rounds_1k = base_r_1k, base_rounds_1k_ws = base_r_1k_ws, base_tp_round = tp_hit * hands,
+        base_time_1k = base_r_1k * seconds, base_time_1k_ws = base_r_1k_ws * seconds,
         -- for the Monte Carlo check (dpsim.run_tp)
         sim = {
             hit = hit, crit = crit, critdmg = gear.critdmg or 0, ratio = ratio, skill = skill, fstr = fstr, ldf = ctx.ldf,
             hit_sub = hit_s, ratio_sub = ratio_s, skill_sub = ctx.sub_skill or skill,
-            mdmg = ctx.main.damage, sdmg = ctx.dual and ctx.sub.damage or 0, dual = ctx.dual, h2h = ctx.h2h,
+            mdmg = main_dmg(ctx), sdmg = ctx.dual and ctx.sub.damage or 0, dual = ctx.dual, h2h = ctx.h2h,
             qa = clamp((gear.qa or 0) / 100, 0, 1), ta = clamp((gear.ta or 0) / 100, 0, 1), da = clamp((gear.da or 0) / 100, 0, 1),
             oax_m = oaxn(ctx.main), oax_s = ctx.dual and oaxn(ctx.sub) or (ctx.h2h and oaxn(ctx.main)) or nil,
             seconds = seconds, tp_hit = tp_hit, ws_return = ws_return, ws_at = ctx.ws_tp or 1000,
@@ -601,7 +698,7 @@ local function evaluate_ws(gear, ctx)
     local skill = ctx.skill or 0;
     local pdif = pdif_mean(ratio, skill, false, 0, ctx.ldf);
     local cpdif = pdif_mean(ratio, skill, true, gear.critdmg or 0, ctx.ldf);
-    local fstr = clamp((stats.str - ctx.vit) / 4, -8, 15);
+    local fstr = fstr_ctx(ctx, stats.str, ctx.vit);
     -- only weaponskills with a critical-hit row can crit
     local crit = 0;
     if ws and ws.crit then crit = clamp(0.05 + gear.crit / 100 + L(ws.crit, tp) / 100, 0, 1); end
@@ -627,7 +724,7 @@ local function evaluate_ws(gear, ctx)
         return hit * ((1 - crit) * d * ftp * pdif + crit * d * ftp * cpdif);
     end
 
-    local mdmg = ctx.main.damage;
+    local mdmg = main_dmg(ctx);
     local tp_full, tp_extra = ws_tp_values(gear, ctx);
     local total, nhits, tp_ret;
     if physical then
@@ -704,6 +801,7 @@ end
 M.add_set_bonus = add_set_bonus;
 
 local function sum_assign(assign, ctx)
+    maybe_yield();
     local s = new_sum(ctx);
     local sc = nil;
     for _, slot in ipairs(SEARCH_SLOTS) do
@@ -1242,6 +1340,7 @@ function M.build_context(env, c)
     -- already in it) through the skill curve + Accuracy traits + Accuracy merits.
     -- DEX and gear are added per set by the evaluators.
     local main_skill = (env.skills or {})[ctx.skill];
+    ctx.h2h_nat = math.floor(((env.skills or {})[1] or (env.level or 75) * 3) * 0.11) + 3;   -- fists' own damage (H2H)
     ctx.acc_parts = {
         skill = main_skill, skill_acc = M.acc_from_skill(main_skill or ((env.level or 75) * 3)),
         trait = traits.acc or 0, merit = merit.acc or 0, blu = blu_st.acc or 0,
@@ -1298,9 +1397,9 @@ function M.build_context(env, c)
     ctx.ws_name = M.pick_ws(ctx.ws_options, env.job, env.last_ws);
     ctx.ws_tp = clamp(tonumber(params.ws_tp) or 1000, 1000, 3000);
     ctx.ws_tp_at = clamp(tonumber(params.ws_tp_at) or ctx.ws_tp, ctx.ws_tp, 3000);
-    ctx.ws_granted = params.ws_granted and true or false;
     ctx.ws_auto = ctx.ws_name == nil;
     if ctx.ws_auto and dpws and #ctx.ws_options > 0 then ctx.ws_name = auto_ws(ctx, worn); end
+    M.ws_weapon_rules(ctx);
     ctx.ws = (dpws and ctx.ws_name) and dpws.LIST[ctx.ws_name] or nil;
     return ctx, worn;
 end
@@ -1368,6 +1467,18 @@ function M.weapon_type(main)
     return dpws.SKILL_TO_WEAPON[main.skill or 0];
 end
 
+-- CatsEyeXI weapon-given weaponskills (dpam): a relic WS needs its relic weapon in the main
+-- hand; a mythic / empyrean WS can be learned by quest and used with any weapon of the type,
+-- and does +10% with the weapon that gives it. Sets x.ws_granted / x.ws_blocked for x.ws_name.
+function M.ws_weapon_rules(x)
+    local id = x.main and x.main.id or nil;
+    local kind = (dpam and x.ws_name) and dpam.ws_kind(x.ws_name) or nil;
+    local gives = kind ~= nil and dpam.grants(id, x.ws_name);
+    x.ws_kind = kind;
+    x.ws_granted = gives or (kind == nil and M.params.ws_granted) or false;
+    x.ws_blocked = kind == 'relic' and not gives;
+end
+
 -- Every weaponskill for the weapon type this job can use (physical ones first).
 function M.ws_options(weapon_type, job, level)
     if dpws == nil or weapon_type == nil then return {}; end
@@ -1402,7 +1513,9 @@ auto_ws = function(ctx, worn)
     local best_n, best_v = nil, -1;
     for _, name in ipairs(ctx.ws_options) do
         local w = dpws.LIST[name];
-        if (w.c == 'P' or w.c == 'H') and dpws.job_level(w, ctx.job) ~= nil then
+        ctx.ws_name = name;
+        M.ws_weapon_rules(ctx);   -- a relic WS only with its relic; +10% with the weapon that gives it
+        if (w.c == 'P' or w.c == 'H') and dpws.job_level(w, ctx.job) ~= nil and not ctx.ws_blocked then
             ctx.ws = w;
             local v = evaluate_ws(worn, ctx).ws_dmg;
             if v > best_v then best_n, best_v = name, v; end
@@ -1781,6 +1894,7 @@ function M.weapon_ctx(ctx, env, armor, main, sub, main_st, sub_st)
     x.ws_auto = x.ws_name == nil;
     x.ws = nil;
     if x.ws_auto and dpws and #x.ws_options > 0 then x.ws_name = auto_ws(x, sum_assign(armor, x)); end
+    M.ws_weapon_rules(x);
     x.ws = (dpws and x.ws_name) and dpws.LIST[x.ws_name] or nil;
     x.ws_fixed, x.ws_fixed_from, x.ws_sim = nil, nil, nil;
     if x.mode ~= 'ws' and x.ws ~= nil then
@@ -1845,15 +1959,25 @@ function M.find_weapons(ctx, env, cands, best, up)
         list = {}, subs = {}, count = #list,
     };
 
+    -- main hands: only the weapon type the weaponskill is picked for (the WS row's
+    -- weapon type; "Your weapon" = the type you hold), so the sets can do that WS
+    local want_type = M.params.ws_type or M.weapon_type(cur_main);
+    if M.params.ws_type == nil and M.params.ws_name ~= nil and dpws ~= nil then
+        -- a WS picked for your weapon: its type (the same, unless the data says otherwise)
+        local ws_ = dpws.LIST[M.params.ws_name];
+        if ws_ ~= nil and ws_.w ~= nil then want_type = ws_.w; end
+    end
+    res.weapon_type = want_type;
     local scored = {};
     for _, c in ipairs(list) do
-        local skip = false;
+        local skip = want_type ~= nil and M.weapon_type(c.w) ~= want_type;
         local sub, sst = sub_for(c.w);
         -- one rare item can't be in both hands
         if sub ~= nil and c.rare and c.id ~= nil and sub.id == c.id then skip = true; end
         if not skip then
             local x = M.weapon_ctx(ctx, env, best, c.w, sub, c.st, sst);
-            if not (ctx.mode == 'ws' and x.ws == nil) then
+            -- a relic WS picked by hand: only its relic weapon can do it
+            if not (ctx.mode == 'ws' and x.ws == nil) and not (x.ws_blocked and not x.ws_auto) then
                 local e = score(x, best);
                 scored[#scored + 1] = { item = c, x = x, dps = e.dps, gain = e.dps - base, ws = x.ws_name, args = { c.w, sub, c.st, sst } };
             end
@@ -2273,6 +2397,7 @@ function M.calculate(c, mode)
             use_food(choices[i]);
             local b_, _, ev = optimize(ctx, cands, seed, math.floor(250000 / n_try));
             evals = evals + ev;
+            M.yield(0.6 * i / n_try);
             local e_ = ctx.eval(sum_assign(b_, ctx), ctx);
             if best_eval == nil or e_.score > best_eval.score then
                 best, best_eval, best_food = b_, e_, choices[i];
@@ -2334,7 +2459,9 @@ function M.calculate(c, mode)
             gain = (cur_eval.dps > 0) and (best_eval.dps / cur_eval.dps - 1) * 100 or 0,
             time = os.clock(),
         };
+        M.yield(0.65);
         S.result.sim = M.simulate(S.result);
+        M.yield(0.75);
         -- how the best set holds up if the enemy is not what you set (level, evasion, defense)
         if not M._quick and M.params.robust ~= false then
             local okr, rb = pcall(M.robustness, ctx, cands, best, start);
@@ -2529,7 +2656,9 @@ function M.calculate_all(c, mode)
     P.ws_tp_at = nil;
     M._quick = true;
     local okq, errq = pcall(function()
+        M.stage(0, 0.08, 'Quick WS set');
         M.calculate(c, 'ws');
+        M.stage(0.08, 0.2, 'Quick TP set (to find the TP you weaponskill at)');
         local rt = M.calculate(c, 'tp');
         if rt ~= nil then
             local at = rt.sim and rt.sim.best and rt.sim.best.avg_ws_tp or nil;
@@ -2540,9 +2669,15 @@ function M.calculate_all(c, mode)
     end);
     M._quick = false;
     if not okq then error(errq, 0); end
+    M.stage(0.2, 0.45, 'Best WS set');
     M.calculate(c, 'ws');
+    M.stage(0.45, 0.55, 'Aftermath WS sets');
     local oka_, erra = pcall(M.calc_am_sets, c);
-    if not oka_ then M.am_sets = nil; M.am_error = tostring(erra); else M.am_error = nil; end
+    if not oka_ then
+        M.am_sets = nil; M.am_error = tostring(erra);
+        if tostring(erra):find('Cancelled') then error(erra, 0); end
+    else M.am_error = nil; end
+    M.stage(0.55, 1, 'Best TP set');
     M.calculate(c, 'tp');
     M.joint_info = { ws_tp = P.ws_tp or 1000, ws_tp_at = P.ws_tp_at, t = os.time() };
     return M.states[mode].result;
@@ -2558,13 +2693,13 @@ function M.calibrate_enemy(name)
     local r = M.states.tp.result;
     if r == nil or r.current == nil then return nil, 'press Calculate (TP set) first'; end
     local ctx, cur = r.ctx, r.current;
-    local fstr_of = function(vit) return clamp(((cur.str or 0) - vit) / 4, -8, 15); end
+    local fstr_of = function(vit) return fstr_ctx(ctx, cur.str, vit); end
     local vit = ctx.vit or 0;
     local meta = {
         acc = cur.acc, lvl_acc = ctx.lvl_acc or 0,
         dmg_of_def = function(def)
             local ratio = clamp((cur.atk or 0) / math.max(1, def), 0.1, 10);
-            local d = math.max(0, (ctx.main and ctx.main.damage or 0) + fstr_of(vit));
+            local d = math.max(0, main_dmg(ctx) + fstr_of(vit));
             return d * pdif_mean(ratio, ctx.skill or 0, false, 0, ctx.ldf);
         end,
     };
@@ -2607,6 +2742,71 @@ function M.simulate(r)
     end);
     if ok then return out; end
     return { error = tostring(out) };
+end
+
+---------------------------------------------------------------------------- TP build sweep
+-- Time and landed swings to 1000 TP as one stat moves, the rest of the set held.
+-- Swings only change at set values of a stat (tiers): the sweep finds them.
+--   r = a TP result (M.states.tp.result); which = 'current' | 'best';
+--   stat = 'stp' | 'haste' | 'magic' | 'dw'; from_ws = start from the TP the WS gives back.
+-- Returns { x0, lo, hi, step, cap, pts = { { x, time, swings, rounds, tp_hit, seconds } }, tiers, now }.
+M.SWEEP = {
+    stp   = { label = 'Store TP',          lo = 0, hi = 100, step = 1 },
+    haste = { label = 'Gear haste %',      lo = 0, hi = 30,  step = 1,    cap = 25 },
+    magic = { label = 'Buff (magic) haste %', lo = 0, hi = 50, step = 0.25, cap = 43.75 },
+    dw    = { label = 'Dual Wield',        lo = 0, hi = 80,  step = 1 },
+};
+function M.tp_sweep(r, which, stat, from_ws)
+    if r == nil or r.ctx == nil or r.mode ~= 'tp' then return nil, 'Calculate the Best TP set first.'; end
+    local S = M.SWEEP[stat];
+    if S == nil then return nil, 'unknown stat'; end
+    local ctx = r.ctx;
+    if stat == 'dw' and not ctx.dual then return nil, 'You are not dual wielding: Dual Wield does nothing here.'; end
+    local assign = r.assign;
+    if which == 'current' then
+        assign = {};
+        for _, ch in ipairs(r.changes or {}) do assign[ch.slot] = ch.from; end
+    end
+    local base = sum_assign(assign, ctx);
+    local bf = ctx.buff or {};
+    local x = setmetatable({}, { __index = ctx });
+    local g = {};
+    for k, v in pairs(base) do g[k] = v; end
+    local x0;
+    if stat == 'stp' then x0 = (ctx.bare.store_tp or 0) + (base.store_tp or 0) + (bf.store_tp or 0);
+    elseif stat == 'haste' then x0 = (base.haste or 0) + (bf.haste or 0);
+    elseif stat == 'magic' then x0 = ctx.magic_haste or 0;
+    else x0 = (ctx.trait_dw or 0) + (base.dual_wield or 0) + (bf.dual_wield or 0); end
+    local function at(xv)
+        if stat == 'stp' then g.store_tp = (base.store_tp or 0) + (xv - x0);
+        elseif stat == 'haste' then g.haste = (base.haste or 0) + (xv - x0);
+        elseif stat == 'magic' then x.magic_haste = xv;
+        else g.dual_wield = (base.dual_wield or 0) + (xv - x0); end
+        local e = evaluate(g, x);
+        local need = from_ws and math.max(0, 1000 - (e.ws_return or 0)) or 1000;
+        local rounds = need / math.max(1, e.tp_round);
+        return { x = xv, time = rounds * e.seconds, rounds = rounds, tp_hit = e.tp_hit, seconds = e.seconds,
+            swings = math.ceil(need / math.max(1, e.tp_hit) - 1e-9), required_dw = e.required_dw };
+    end
+    local hi = math.max(S.hi, math.ceil(x0 / 10) * 10 + 10);
+    local pts = {};
+    local xv = S.lo;
+    while xv <= hi + 1e-9 do pts[#pts + 1] = at(xv); xv = xv + S.step; end
+    local now = at(x0);
+    -- tiers: runs of the same swing count
+    local tiers = {};
+    for _, p in ipairs(pts) do
+        local t = tiers[#tiers];
+        if t == nil or t.swings ~= p.swings then tiers[#tiers + 1] = { swings = p.swings, from = p.x, to = p.x };
+        else t.to = p.x; end
+    end
+    -- where time stops improving (a cap): the first point within 0.1% of the fastest
+    local tmin = math.huge;
+    for _, p in ipairs(pts) do if p.time < tmin then tmin = p.time; end end
+    local fastest = nil;
+    for _, p in ipairs(pts) do if p.time <= tmin * 1.001 then fastest = p.x; break; end end
+    return { stat = stat, label = S.label, x0 = x0, lo = S.lo, hi = hi, step = S.step, cap = S.cap,
+        required_dw = stat == 'dw' and now.required_dw or nil, pts = pts, tiers = tiers, now = now, fastest = fastest };
 end
 
 ---------------------------------------------------------------------------- best sets for a configuration
@@ -2751,6 +2951,7 @@ function M.sim_configs(c, cfgs)
     local res = {};
     local first = nil;
     for i, cfg in ipairs(cfgs) do
+        M.yield((i - 1) / math.max(1, #cfgs));
         local r, err = M.sim_config(c, cfg);
         res[i] = r or { error = err };
         if r and r.sim then
@@ -2763,7 +2964,6 @@ function M.sim_configs(c, cfgs)
 end
 
 -- Advice only: this module never equips anything. You change gear yourself.
-function M.tick() end
 
 function M.setup(helpers) H = helpers; end
 

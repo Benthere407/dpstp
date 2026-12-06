@@ -611,4 +611,22 @@ function M.for_weapon(item_id)
     return { id = w[1], kind = M.kind(w[1]), ws = w[2] };
 end
 
+-- Weaponskill -> 'relic' / 'mythic' / 'empyrean' (the kind of weapon that gives it), or nil.
+-- CatsEyeXI: a relic WS needs its relic weapon equipped; mythic / empyrean WS can be
+-- learned by quest and used with any weapon of the type, +10% with the weapon itself.
+local WS_KIND = nil;
+function M.ws_kind(ws)
+    if ws == nil then return nil; end
+    if WS_KIND == nil then
+        WS_KIND = {};
+        for _, w in pairs(M.WEAPONS) do WS_KIND[w[2]:lower()] = M.kind(w[1]); end
+    end
+    return WS_KIND[ws:lower()];
+end
+
+-- true when weapon item_id is one that gives weaponskill ws (relic / mythic / empyrean)
+function M.grants(item_id, ws)
+    local w = item_id and M.WEAPONS[item_id] or nil;
+    return w ~= nil and ws ~= nil and w[2]:lower() == ws:lower();
+end
 return M;

@@ -209,10 +209,13 @@ function M.run_tp(s, w, minutes, seed, dpws)
     local per_min, rounds_hist, ws_dmgs, ws_tps = {}, {}, {}, {};
     local rounds_since, total_dmg, n_ws = 0, 0, 0;
     local ret_sum, ret_zero = 0, 0;
+    local melee_sum, ws_sum = 0, 0;   -- damage by source (white damage vs weaponskills)
     local threshold = s.ws_at or 1000;
     local guard = 0;
     while #per_min < minutes and guard < 2000000 do
         guard = guard + 1;
+        -- long runs hand the frame back to the game now and then (dpbest's background work)
+        if M.yield_hook and guard % 512 == 0 then M.yield_hook(#per_min / math.max(1, minutes)); end
         -- one attack round
         local two = s.dual or s.h2h;
         local mx = multi(rnd, s);
@@ -238,12 +241,14 @@ function M.run_tp(s, w, minutes, seed, dpws)
         end
         tp = math.min(3000, tp);
         dmg_win = dmg_win + rdmg;
+        melee_sum = melee_sum + rdmg;
         t = t + s.seconds;
         rounds_since = rounds_since + 1;
         if tp >= threshold then
             local wd, back = M.ws_roll(rnd, w, tp, dpws);
             if w == nil then wd, back = s.ws_fixed or 0, s.ws_return or 0; end
             dmg_win = dmg_win + wd;
+            ws_sum = ws_sum + wd;
             ws_dmgs[#ws_dmgs + 1] = wd;
             ws_tps[#ws_tps + 1] = tp;
             rounds_hist[rounds_since] = (rounds_hist[rounds_since] or 0) + 1;
@@ -276,6 +281,7 @@ function M.run_tp(s, w, minutes, seed, dpws)
         avg_ws_tp = n_ws > 0 and tp_sum / n_ws or 0,
         avg_ws_return = n_ws > 0 and ret_sum / n_ws or 0,
         ws_return_zero_pct = n_ws > 0 and ret_zero / n_ws * 100 or 0,
+        ws_share = (melee_sum + ws_sum) > 0 and ws_sum / (melee_sum + ws_sum) or 0,   -- of all damage dealt
     };
 end
 
@@ -284,6 +290,7 @@ function M.run_ws(w, tp, n, seed, dpws)
     local rnd = new_rng(seed);
     local list, sum, zero = {}, 0, 0;
     for i = 1, n do
+        if M.yield_hook and i % 512 == 0 then M.yield_hook(i / n); end
         local d = M.ws_roll(rnd, w, tp, dpws);
         list[i] = d;
         sum = sum + d;
