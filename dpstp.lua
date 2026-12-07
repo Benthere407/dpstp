@@ -1,6 +1,6 @@
 addon.name      = 'dpstp';
 addon.author    = 'OpenAI / Dan';
-addon.version   = '0.7.0';
+addon.version   = '0.8.0';
 addon.desc      = 'TP / Dual Wield / Haste / Store TP optimizer.';
 addon.link      = '';
 
