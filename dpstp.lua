@@ -3887,6 +3887,14 @@ ashita.events.register('command', 'command_cb', function (e)
             if v == 'on' or v == 'off' then P.upgrades = (v == 'on'); end
             print(chat.header(addon.name):append(chat.message('Best set upgrades (gear you don\'t have): ' .. (P.upgrades and 'on' or 'off'))));
             return;
+        elseif sub_cmd == 'simlength' then
+            -- /dpstp best simlength [minutes] [weaponskills]
+            local m, n = tonumber(args[4] or ''), tonumber(args[5] or '');
+            if m and dpbest.set_sim_length then dpbest.set_sim_length('tp', m); end
+            if n and dpbest.set_sim_length then dpbest.set_sim_length('ws', n); end
+            print(chat.header(addon.name):append(chat.message(('Best set simulation: %d minutes (TP), %d weaponskills (WS)'):format(
+                P.sim_minutes or 300, P.sim_ws or 4000))));
+            return;
         elseif sub_cmd == 'robust' then
             local v = (args[4] or ''):lower();
             if v == 'on' or v == 'off' then P.robust = (v == 'on'); end

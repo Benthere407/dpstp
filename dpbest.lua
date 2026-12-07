@@ -1434,6 +1434,8 @@ function M.save_food_prefs()
         if f == nil then return; end
         for id in pairs(M.params.food_favs) do f:write(('fav %d\n'):format(id)); end
         for id in pairs(M.params.food_compare) do f:write(('cmp %d\n'):format(id)); end
+        if M.params.sim_minutes then f:write(('simmin %d\n'):format(M.params.sim_minutes)); end
+        if M.params.sim_ws then f:write(('simws %d\n'):format(M.params.sim_ws)); end
         f:close();
     end);
 end
@@ -1446,6 +1448,8 @@ function M.load_food_prefs()
             id = tonumber(id);
             if id and k == 'fav' then M.params.food_favs[id] = true; end
             if id and k == 'cmp' then M.params.food_compare[id] = true; end
+            if id and k == 'simmin' then M.params.sim_minutes = math.max(1, math.min(6000, id)); end
+            if id and k == 'simws' then M.params.sim_ws = math.max(100, math.min(100000, id)); end
         end
         f:close();
     end);
@@ -2742,6 +2746,22 @@ function M.simulate(r)
     end);
     if ok then return out; end
     return { error = tostring(out) };
+end
+
+-- Change how long the Best tab's simulation runs (kind 'tp': minutes, 'ws':
+-- weaponskills), save it, and re-run the simulation on the results shown now.
+M.SIM_LIMITS = { tp = { 1, 6000 }, ws = { 100, 100000 } };
+function M.set_sim_length(kind, n)
+    local lim = M.SIM_LIMITS[kind];
+    n = math.floor(tonumber(n) or 0);
+    if lim == nil or n <= 0 then return false; end
+    n = clamp(n, lim[1], lim[2]);
+    if kind == 'ws' then M.params.sim_ws = n; else M.params.sim_minutes = n; end
+    M.save_food_prefs();
+    local S = M.states[kind];
+    local r = S and S.result;
+    if r == nil or dpsim == nil then return true; end
+    return M.start_job('Simulating', function() r.sim = M.simulate(r); end) or true;
 end
 
 ---------------------------------------------------------------------------- TP build sweep

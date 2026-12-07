@@ -2726,6 +2726,44 @@ local function chip(label, on)
     return c;
 end
 
+-- How long a simulation runs: a popup with presets and a typed number.
+-- Call every frame after imgui.OpenPopup(id). Returns the picked number (clamped) or nil.
+local SIM_MINUTES = { 1, 5, 10, 30, 60, 120, 300, 600, 1200, 3000 };
+local SIM_WS_COUNTS = { 500, 1000, 2000, 4000, 10000, 20000, 50000 };
+local sim_len_buf = {};
+local function sim_len_popup(id, cur, presets, unit, lo, hi, x, y)
+    local pick = nil;
+    if x and y then imgui.SetNextWindowPos({ x, y }, ImGuiCond_Appearing); end
+    imgui.PushStyleColor(ImGuiCol_PopupBg, U.rgba(U.VC.bg, 0.98));
+    imgui.PushStyleColor(ImGuiCol_FrameBg, U.VC.card);
+    if imgui.BeginPopup(id) then
+        imgui.TextDisabled('Longer = steadier numbers, but it takes longer to run.');
+        for _, v in ipairs(presets) do
+            if imgui.Selectable(('%d %s##%s%d'):format(v, unit, id, v), v == cur) then pick = v; end
+        end
+        imgui.Separator();
+        local b = sim_len_buf[id];
+        if b == nil then b = { tostring(cur or '') }; sim_len_buf[id] = b; end
+        imgui.PushItemWidth(110);
+        imgui.InputText(id .. '_in', b, 8);
+        imgui.PopItemWidth();
+        imgui.SameLine();
+        if chip('Set' .. id .. '_set', false) then pick = tonumber(b[1]); end
+        imgui.SameLine();
+        imgui.TextDisabled(('%s (%d-%d)'):format(unit, lo, hi));
+        if pick ~= nil then
+            pick = math.max(lo, math.min(hi, math.floor(pick)));
+            sim_len_buf[id] = nil;
+            imgui.CloseCurrentPopup();
+        end
+        imgui.EndPopup();
+    else
+        sim_len_buf[id] = nil;
+    end
+    imgui.PopStyleColor(2);
+    return pick;
+end
+
 -- Aftermath option: auto / off / always level 1-3
 local AM_OPTS = { { 'auto', 'Auto (if it helps)' }, { 'off', 'Off' }, { 1000, 'Lv1 (1000 TP)' }, { 2000, 'Lv2 (2000 TP)' }, { 3000, 'Lv3 (3000 TP)' } };
 local function aftermath_combo(x, y, w, h)
@@ -3860,12 +3898,32 @@ local function draw_best(c, x, y, w, h, mode)
         dl:AddRectFilled({ cx, cy - 3 }, { cx + iw, cy - 2 }, U.col(VC.line, 0.5));
         U.text(cx + 10, cy + 2, HUD.accent or VC.accent, 'SIMULATED', 0.85);
         local sx = cx + 10 + U.text_w('SIMULATED') * 0.85 + 12;
+        -- how long it runs: click to change (re-runs the simulation)
+        do
+            local kind = is_ws and 'ws' or 'tp';
+            local cur_n = is_ws and best.params.sim_ws or best.params.sim_minutes;
+            local lbl = is_ws and (cur_n .. ' WS') or (cur_n .. ' min');
+            local bw_ = U.text_w(lbl) * 0.85 + 16;
+            local pid = '##dpbest_simlen_' .. kind;
+            local clk_, hov_ = U.hit(pid .. '_btn', sx - 4, cy - 1, bw_, lh + 4);
+            dl:AddRectFilled({ sx - 4, cy - 1 }, { sx - 4 + bw_, cy + lh + 3 }, U.col(VC.accent, hov_ and 0.28 or 0.12), 6);
+            U.text(sx + 4, cy + 2, hov_ and HUD.text or HUD.subtext, lbl, 0.85);
+            if hov_ then
+                imgui.SetTooltip(is_ws and 'How many weaponskills each set rolls (click: change, re-runs the simulation).'
+                    or 'How many minutes of fighting each set is simulated for (click: change, re-runs the simulation).');
+            end
+            if clk_ then imgui.OpenPopup(pid); end
+            local picked = is_ws and sim_len_popup(pid, cur_n, SIM_WS_COUNTS, 'WS', best.SIM_LIMITS.ws[1], best.SIM_LIMITS.ws[2], sx - 4, cy + lh + 6)
+                or sim_len_popup(pid, cur_n, SIM_MINUTES, 'min', best.SIM_LIMITS.tp[1], best.SIM_LIMITS.tp[2], sx - 4, cy + lh + 6);
+            if picked ~= nil and picked ~= cur_n then best.set_sim_length(kind, picked); end
+            sx = sx + bw_ + 8;
+        end
         local l1, l2, tip;
         if sim.error then
             l1 = 'Simulation failed: ' .. sim.error;
         elseif is_ws then
-            l1 = ('%d weaponskills: now %.0f (10-90%%: %.0f-%.0f)  >  best %.0f (%.0f-%.0f)  \194\183  best wins %.0f%%'):format(
-                sim.n, sim.cur.mean, sim.cur.p10, sim.cur.p90, sim.best.mean, sim.best.p10, sim.best.p90, sim.win * 100);
+            l1 = ('Now %.0f (10-90%%: %.0f-%.0f)  >  best %.0f (%.0f-%.0f)  \194\183  best wins %.0f%%'):format(
+                sim.cur.mean, sim.cur.p10, sim.cur.p90, sim.best.mean, sim.best.p10, sim.best.p90, sim.win * 100);
             l2 = ('Median %.0f > %.0f  \194\183  no damage at all: %.1f%% > %.1f%%'):format(
                 sim.cur.p50, sim.best.p50, sim.cur.zero_pct, sim.best.zero_pct);
             tip = 'Each weaponskill rolled hit by hit: hit chance, crits, Double/Triple/Quad Attack,\n'
@@ -3873,8 +3931,8 @@ local function draw_best(c, x, y, w, h, mode)
                 .. '10-90%: 8 in 10 weaponskills land between these numbers.\n'
                 .. 'Best wins: how often the best set\'s weaponskill beats the current one (same rolls for both).';
         else
-            l1 = ('%d minutes: now %.1f DPS (10-90%%: %.1f-%.1f)  >  best %.1f (%.1f-%.1f)  \194\183  best wins %.0f%% of minutes'):format(
-                sim.n, sim.cur.mean, sim.cur.p10, sim.cur.p90, sim.best.mean, sim.best.p10, sim.best.p90, sim.win * 100);
+            l1 = ('Now %.1f DPS (10-90%%: %.1f-%.1f)  >  best %.1f (%.1f-%.1f)  \194\183  best wins %.0f%% of minutes'):format(
+                sim.cur.mean, sim.cur.p10, sim.cur.p90, sim.best.mean, sim.best.p10, sim.best.p90, sim.win * 100);
             -- the most common rounds-per-weaponskill counts for the best set
             local top = {};
             for _, x in ipairs(sim.best.rounds) do top[#top + 1] = x; end
@@ -4182,7 +4240,6 @@ local SIM_CONTENT = {
 };
 local SIM_CONTENT_BY = {};
 for _, ct in ipairs(SIM_CONTENT) do SIM_CONTENT_BY[ct.k] = ct; end
-local SIM_MINUTES = { 60, 300, 600 };
 ui.sim = ui.sim or { cfgs = nil, res = nil, ver = 0, res_ver = -1, minutes = 300, loaded_for = nil, fq = { '' } };
 
 local function sim_file() return addon_dir() .. 'dpstp_simcfg_' .. char_key() .. '.txt'; end
@@ -4420,10 +4477,10 @@ draw_simulate = function(c, x, y, w, h)
     end
     bx = bx - bw - 10;
     local mk, mw = button('##dpsim_min', SM.minutes .. ' min', bx, false, 'How long each setup fights (click: change). Longer = steadier numbers.');
-    if mk then
-        local idx = 1;
-        for i, v in ipairs(SIM_MINUTES) do if v == SM.minutes then idx = i; end end
-        SM.minutes = SIM_MINUTES[(idx % #SIM_MINUTES) + 1];
+    if mk then imgui.OpenPopup('##dpsim_minpop'); end
+    local picked = sim_len_popup('##dpsim_minpop', SM.minutes, SIM_MINUTES, 'min', 1, 6000, bx - mw, cy + lh + 8);
+    if picked ~= nil and picked ~= SM.minutes then
+        SM.minutes = picked;
         sim_changed();
     end
     bx = bx - mw - 10;
