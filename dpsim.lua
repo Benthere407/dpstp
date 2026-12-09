@@ -200,6 +200,23 @@ function M.ws_roll(rnd, w, tp, dpws)
 end
 
 ---------------------------------------------------------------------------- runs
+-- Job abilities used on cooldown (dpbest.attach_ja): x.ja = { groups = { { dur, recast } },
+-- phases = { [mask] = sim numbers } }. Every group is used at the start of the fight
+-- and again each time its recast is over; bit i of mask = group i is up at time t.
+local function ja_mask(groups, t)
+    local m = 0;
+    for i, g in ipairs(groups) do
+        if (t % g.recast) < g.dur then m = m + 2 ^ (i - 1); end
+    end
+    return m;
+end
+local function ja_phase(x, t)
+    local ja = x and x.ja;
+    if ja == nil then return x; end
+    return ja.phases[ja_mask(ja.groups, t)] or x;
+end
+M.ja_mask = ja_mask;
+
 -- Melee + weaponskills for `minutes` minutes of attacking (one long fight, cut into
 -- one-minute windows). s = dpbest evaluate(...).sim, w = the WS set's .sim.
 function M.run_tp(s, w, minutes, seed, dpws)
@@ -216,37 +233,43 @@ function M.run_tp(s, w, minutes, seed, dpws)
         guard = guard + 1;
         -- long runs hand the frame back to the game now and then (dpbest's background work)
         if M.yield_hook and guard % 512 == 0 then M.yield_hook(#per_min / math.max(1, minutes)); end
-        -- one attack round
-        local two = s.dual or s.h2h;
-        local mx = multi(rnd, s);
+        -- one attack round (with the job abilities that are up now)
+        local cs = ja_phase(s, t);
+        local two = cs.dual or cs.h2h;
+        local mx = multi(rnd, cs);
         local n_main = 1 + mx;
-        if mx == 0 and s.oax_m then n_main = math.min(oax_roll(rnd, s.oax_m), two and 7 or 8); end
+        if mx == 0 and cs.oax_m then n_main = math.min(oax_roll(rnd, cs.oax_m), two and 7 or 8); end
         local rdmg = 0;
-        for _ = 1, n_main do
-            local d, landed = swing(rnd, s, s.mdmg);
+        local addhit = cs.addhit or 0;   -- En-spell damage on a landed hit
+        for sw = 1, n_main do
+            local d, landed = swing(rnd, cs, cs.mdmg);
             rdmg = rdmg + d;
-            if landed then tp = tp + s.tp_hit; end
+            if landed then
+                tp = tp + cs.tp_hit; rdmg = rdmg + addhit;
+                if sw == 1 then rdmg = rdmg + (cs.addround or 0); end   -- En-spell II
+            end
         end
         if two then
             -- off hand / second fist: its own Quad / Triple / Double Attack roll (LSB)
-            local mx2 = multi(rnd, s);
+            local mx2 = multi(rnd, cs);
             local n_sub = 1 + mx2;
-            if mx2 == 0 and s.oax_s then n_sub = oax_roll(rnd, s.oax_s); end
+            if mx2 == 0 and cs.oax_s then n_sub = oax_roll(rnd, cs.oax_s); end
             n_sub = math.min(n_sub, 8 - n_main);
             for _ = 1, math.max(1, n_sub) do
-                local d, landed = swing(rnd, s, s.dual and s.sdmg or s.mdmg, s.dual);
+                local d, landed = swing(rnd, cs, cs.dual and cs.sdmg or cs.mdmg, cs.dual);
                 rdmg = rdmg + d;
-                if landed then tp = tp + s.tp_hit; end
+                if landed then tp = tp + cs.tp_hit; rdmg = rdmg + addhit; end
             end
         end
+        tp = tp + (cs.regain or 0) / 3 * cs.seconds;   -- Regain: TP every 3 seconds
         tp = math.min(3000, tp);
         dmg_win = dmg_win + rdmg;
         melee_sum = melee_sum + rdmg;
-        t = t + s.seconds;
+        t = t + cs.seconds;
         rounds_since = rounds_since + 1;
         if tp >= threshold then
-            local wd, back = M.ws_roll(rnd, w, tp, dpws);
-            if w == nil then wd, back = s.ws_fixed or 0, s.ws_return or 0; end
+            local wd, back = M.ws_roll(rnd, ja_phase(w, t), tp, dpws);
+            if w == nil then wd, back = cs.ws_fixed or 0, s.ws_return or 0; end
             dmg_win = dmg_win + wd;
             ws_sum = ws_sum + wd;
             ws_dmgs[#ws_dmgs + 1] = wd;
@@ -288,10 +311,14 @@ end
 -- n weaponskills at tp with the WS set's numbers.
 function M.run_ws(w, tp, n, seed, dpws)
     local rnd = new_rng(seed);
+    -- job abilities on cooldown: each weaponskill at a random moment of the fight
+    -- (its own random numbers, so the sets compared still share the same rolls)
+    local rnd_t = w and w.ja and new_rng(seed + 1) or nil;
     local list, sum, zero = {}, 0, 0;
     for i = 1, n do
         if M.yield_hook and i % 512 == 0 then M.yield_hook(i / n); end
-        local d = M.ws_roll(rnd, w, tp, dpws);
+        local wi = rnd_t and ja_phase(w, rnd_t() * 36000) or w;
+        local d = M.ws_roll(rnd, wi, tp, dpws);
         list[i] = d;
         sum = sum + d;
         if d == 0 then zero = zero + 1; end

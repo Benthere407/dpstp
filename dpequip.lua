@@ -1619,34 +1619,6 @@ local function read_stats()
     return out;
 end
 
-local function draw_stats(x, y, w)
-    local dl = DL();
-    local HUD, VC = U.HUD, U.VC;
-    local lh = U.line_h();
-    local st = read_stats();
-    local h = lh * 3 + 18;
-    U.card_bg(x, y, w, h, nil);
-    if #st == 0 then
-        U.text(x + 12, y + (h - lh) * 0.5, HUD.faint, 'Stats unavailable');
-        return h;
-    end
-    local cw = w / #st;
-    for i, e in ipairs(st) do
-        local cx = x + (i - 1) * cw;
-        local total = e.base + e.mod;
-        U.text(cx + cw * 0.5 - U.text_w(e.name) * 0.5 * 0.85, y + 8, HUD.muted, e.name, 0.85);
-        local t = tostring(total);
-        U.text(cx + cw * 0.5 - U.text_w(t) * 0.5 * 1.15, y + 8 + lh * 0.9, HUD.text, t, 1.15);
-        local sub = e.mod ~= 0 and ('%s%d'):format(e.mod < 0 and '-' or '+', math.abs(e.mod)) or '+0';
-        U.text(cx + cw * 0.5 - U.text_w(sub) * 0.5 * 0.8, y + h - lh * 0.85 - 7, e.mod ~= 0 and HUD.accent2 or HUD.faint, sub, 0.85);
-        if i > 1 then dl:AddRectFilled({ cx, y + 10 }, { cx + 1, y + h - 10 }, U.col(VC.line)); end
-        if U.mouse_over(cx, y, cw, h) and not ui.drag then
-            imgui.SetTooltip(('%s  %d\nBase %d (job and level)\n%s %d from gear, buffs and prestige'):format(e.name, total, e.base, e.mod < 0 and '-' or '+', math.abs(e.mod)));
-        end
-    end
-    return h;
-end
-
 -- Buffs (dpbuffs.lua): what is on you now, and the list you plan with.
 local buff_ui = { loaded_for = nil, vbuf = {} };
 local function buff_counts()
@@ -1737,6 +1709,12 @@ local function enemy_lv_kind(ex, cy, bh, id)
     return ex + Z(210) + 14;
 end
 
+-- seconds as m:ss
+local function fmt_mmss(s)
+    s = math.floor((s or 0) + 0.5);
+    return ('%d:%02d'):format(math.floor(s / 60), s % 60);
+end
+
 -- the Buffs row: summary + a popup to plan with
 local function draw_buffs_row(x, y, w, bh)
     local HUD, VC = U.HUD, U.VC;
@@ -1798,6 +1776,14 @@ local function draw_buffs_row(x, y, w, bh)
             buffs_changed();
         end
         imgui.SameLine();
+        local jt = { P.ja_timing ~= false };
+        if imgui.Checkbox('Abilities on cooldown##dpbjat', jt) then P.ja_timing = jt[1]; buffs_changed(); end
+        if imgui.IsItemHovered() then
+            imgui.SetTooltip('On: job abilities like Berserk, Aggressor, Warcry or Focus count only for the share of the fight they are up\n'
+                .. '(how long they last vs. their recast, LSB numbers). The simulation uses them on cooldown.\n'
+                .. 'Off: they count as up the whole fight.');
+        end
+        imgui.SameLine();
         if imgui.SmallButton('Clear##dpbclear') then P.buffs = {}; P.buff_preset = nil; buffs_changed(); end
         imgui.SameLine();
         if imgui.SmallButton('Reset values##dpbreset') then P.buff_vals = {}; buff_ui.vbuf = {}; buffs_changed(); end
@@ -1845,6 +1831,8 @@ local function draw_buffs_row(x, y, w, bh)
 
         imgui.BeginChild('##dpbufflist', { 0, 0 }, false);
         child_font();
+        local bjob = best and best.last_job or nil;   -- support-job abilities show their sub numbers
+        if buff_ui.vjob ~= bjob then buff_ui.vbuf = {}; buff_ui.vjob = bjob; end
         for _, g in ipairs(B.GROUPS) do
             imgui.TextColored(U.rgba(VC.accent, 1), g);
             for _, e in ipairs(B.LIST) do
@@ -1868,26 +1856,41 @@ local function draw_buffs_row(x, y, w, bh)
                     imgui.SameLine(260);
                     -- its main value (edit for your bard / corsair / gear)
                     local vb = buff_ui.vbuf[e.k];
-                    if vb == nil then vb = { tostring(B.value(e, P.buff_vals)) }; buff_ui.vbuf[e.k] = vb; end
+                    if vb == nil then vb = { tostring(B.value(e, P.buff_vals, bjob)) }; buff_ui.vbuf[e.k] = vb; end
                     imgui.PushItemWidth(60);
                     imgui.InputText('##dpbv' .. e.k, vb, 8);
                     imgui.PopItemWidth();
                     if not imgui.IsItemActive() then
                         local v = tonumber(vb[1]);
-                        local def = e[e.v] or 0;
+                        local def = B.value(e, nil, bjob);
                         local cur = P.buff_vals[e.k];
                         if v ~= nil and v ~= (cur or def) then
                             P.buff_vals[e.k] = (v ~= def) and v or nil;
                             buffs_changed();
                         elseif v == nil then
-                            vb[1] = tostring(B.value(e, P.buff_vals));
+                            vb[1] = tostring(B.value(e, P.buff_vals, bjob));
                         end
                     end
                     imgui.SameLine();
                     local unit = ({ mh = '% magic haste', ja = '% JA haste', attp = '% attack', da = '% double attack',
-                        crit = '% crit rate', acc = ' accuracy', atk = ' attack', str = ' STR', dex = ' DEX', store_tp = ' Store TP',
+                        crit = '% crit rate', ta = '% triple attack', addhit = ' damage per hit', addround = ' damage per round',
+                        regain = ' TP per 3 s', acc = ' accuracy', atk = ' attack', str = ' STR', dex = ' DEX', store_tp = ' Store TP',
                         evadown = ' enemy evasion down', defdown = '% enemy defense down' })[e.v] or '';
                     imgui.TextDisabled(unit .. '  -  ' .. (e.note or ''));
+                    -- used on cooldown: up part of the time
+                    local up = B.uptime and B.uptime(e) or nil;
+                    if up ~= nil then
+                        imgui.SameLine();
+                        local timed = P.ja_timing ~= false;
+                        local txt = timed and ('(up %.0f%%)'):format(up * 100) or '(always up)';
+                        if timed then imgui.TextColored(U.rgba(HUD.warn or VC.accent, 1), txt); else imgui.TextDisabled(txt); end
+                        if imgui.IsItemHovered() then
+                            imgui.SetTooltip(('Lasts %s, can be used again every %s (LSB): used on cooldown it is up %.0f%% of the time.\n'
+                                .. (e.enemy and 'On the enemy: it counts at that share of its full effect (the simulation too).'
+                                    or 'Best sets count it at that share; the simulation switches it on and off as the fight goes on.')):format(
+                                fmt_mmss(e.dur), fmt_mmss(e.recast), up * 100));
+                        end
+                    end
                 end
             end
             imgui.Spacing();
@@ -2178,12 +2181,9 @@ local function draw_equipment(c, x, y, w, h)
     end
     local right_bottom = by + 14;
 
-    -- character stats (live: what you wear now) under the buttons, left column
-    local sw = math.min(w - 24, Z(460));
-    local sh = draw_stats(x + (w - sw) * 0.5, top + 2, sw);
-
+    -- (character stats are in the Attributes panel)
     -- how the shown set scores
-    local sy = top + 2 + sh + 8;
+    local sy = top + 2;
     local lines = {};
     local v = score_view(set);
     if v == nil or (v.tp == nil and v.ws == nil) then
@@ -2404,30 +2404,69 @@ local function draw_attributes(c, x, y, w, h)
     local iw = w - pad * 2 - 6;
     local cy = y + 12;
     U.text(x + pad, cy, HUD.muted, 'ATTRIBUTES');
+    U.text(x + pad + U.text_w('ATTRIBUTES') + 8, cy + lh * 0.1, HUD.faint, 'gear you wear now', 0.85);
+    if U.mouse_over(x + pad, cy, iw, lh) and not ui.drag then
+        imgui.SetTooltip('Everything here is from the gear on your character now (the doll in the middle),\nnot the TP / WS sets below. Equip a set in game to see its numbers.');
+    end
     cy = cy + lh + 10;
 
     -- next weaponskill card
     local current = U.current_tp or 0;
     local ready = current >= 1000;
-    local ch = lh * 3.2 + 22;
+    local ch = lh * 5.4 + 30;
     U.card_bg(x + pad, cy, iw, ch, ready and HUD.good or HUD.tp, ready and (0.6 + U.pulse(3) * 0.4) or 0.6);
     U.text(x + pad + 12, cy + 8, HUD.muted, 'NEXT WS', 0.85);
     local by_ = cy + 8 + lh;
+    local tpr = c.tp_per_round or 0;
+    local rounds_now = (tpr > 0) and math.ceil(math.max(0, 1000 - current) / tpr) or nil;
     if c.main == nil then
         U.text(x + pad + 12, by_, HUD.faint, 'Equip a weapon', 1.15);
     elseif ready then
         U.text(x + pad + 12, by_, HUD.good, 'READY', 1.5);
     else
-        local r = tostring(c.rounds_to_1000 or 0);
+        local r = tostring(rounds_now or c.rounds_to_1000 or 0);
         U.text(x + pad + 12, by_, HUD.text, r, 1.5);
         local ax = x + pad + 12 + U.text_w(r) * 1.5 + 6;
-        U.text(ax, by_ + lh * 0.45, HUD.subtext, (c.rounds_to_1000 == 1) and 'round' or 'rounds');
+        U.text(ax, by_ + lh * 0.45, HUD.subtext, (rounds_now == 1) and 'round' or 'rounds');
+        if rounds_now and c.seconds_per_round then
+            local tx = ax + U.text_w('rounds') + 8;
+            U.text(tx, by_ + lh * 0.45, HUD.muted, ('(%s)'):format(fmt_mmss(rounds_now * c.seconds_per_round)));
+        end
     end
     local tpt = tostring(current);
     U.text(x + pad + iw - 12 - U.text_w(tpt) * 1.5 - U.text_w(' TP'), by_, ready and HUD.good or HUD.tp, tpt, 1.5);
     U.text(x + pad + iw - 12 - U.text_w(' TP'), by_ + lh * 0.45, HUD.muted, ' TP');
-    U.bar(x + pad + 12, cy + ch - 12, iw - 24, 4, math.min(current, 1000) / 1000, ready and HUD.good or HUD.tp);
+    U.bar(x + pad + 12, by_ + lh * 1.6, iw - 24, 4, math.min(current, 1000) / 1000, ready and HUD.good or HUD.tp);
+    -- to 1000 TP: from 0, and from what your last weaponskill left you
+    local function tline(ly, label, rounds, secs, tip)
+        U.text(x + pad + 12, ly, HUD.subtext, label, 0.9);
+        local v = rounds and ('%d rounds  %s'):format(rounds, fmt_mmss(secs or 0)) or '--';
+        U.text(x + pad + iw - 12 - U.text_w(v) * 0.9, ly, rounds and HUD.text or HUD.faint, v, 0.9);
+        if tip and U.mouse_over(x + pad, ly - 2, iw, lh + 4) and not ui.drag then imgui.SetTooltip(tip); end
+    end
+    local l1 = by_ + lh * 1.6 + 12;
+    tline(l1, '0 > 1000 TP', c.rounds_from_zero, c.seconds_from_zero,
+        ('Rounds and time from 0 TP to 1000 TP with this gear (%s TP a round, %.2f s a round).'):format(
+            tpr > 0 and ('%.0f'):format(tpr) or '--', c.seconds_per_round or 0));
+    local ret = c.ws_return or c.ws_return_est;
+    tline(l1 + lh + 4, ret and ('After WS (%s%d TP)'):format(c.ws_return and '' or '~', ret) or 'After WS', c.rounds_after_ws, c.seconds_after_ws,
+        c.ws_return and ('Your last weaponskill left %d TP: rounds and time from there back to 1000.'):format(c.ws_return)
+            or ('Estimated: %s gives back about %d TP with this gear if every hit lands (LSB: first hit and off hand /\nsecond fist a full hit\'s TP, other hits 10 x Store TP). Use a weaponskill and the real TP it leaves is used.'):format(
+                c.ws_return_est_name or 'a 1-hit weaponskill', c.ws_return_est or 0));
     cy = cy + ch + 12;
+
+    -- attack speed
+    local rh0 = lh + 7;
+    local function speed_cell(px, pw, label, value, tip)
+        diamond(dl, px + 6, cy + lh * 0.5, 5, U.col(HUD.accent2));
+        U.text(px + 20, cy, HUD.subtext, label);
+        U.text(px + pw - U.text_w(value), cy, HUD.text, value);
+        if tip and U.mouse_over(px - 4, cy - 3, pw + 8, rh0) and not ui.drag then imgui.SetTooltip(tip); end
+    end
+    local hw0 = (iw - 14) * 0.5;
+    speed_cell(x + pad, hw0, 'Delay', c.attack_round_delay and ('%.0f'):format(c.attack_round_delay) or '--', 'Attack round delay (after haste, Dual Wield / Martial Arts)');
+    speed_cell(x + pad + hw0 + 14, hw0, 'Round', c.seconds_per_round and ('%.2fs'):format(c.seconds_per_round) or '--', 'Seconds per attack round');
+    cy = cy + rh0 + 6;
 
     -- rows
     local rh = lh + 7;
@@ -2435,14 +2474,40 @@ local function draw_attributes(c, x, y, w, h)
         U.text(x + pad, cy, cc, title, 0.85);
         cy = cy + lh * 0.85 + 6;
     end
-    local function row(label, value, ic, vcol, tip)
-        local hov = U.mouse_over(x + pad - 4, cy - 3, iw + 8, rh);
-        if hov then dl:AddRectFilled({ x + pad - 6, cy - 3 }, { x + pad + iw + 6, cy + rh - 4 }, U.col({ 1, 1, 1, 0.04 }), 4); end
-        diamond(dl, x + pad + 6, cy + lh * 0.5, 5, U.col(ic));
-        U.text(x + pad + 20, cy, HUD.subtext, label);
-        U.text(x + pad + iw - U.text_w(value), cy, vcol or HUD.text, value);
+    -- one stat in a cell (px, pw): diamond, label, value on the right (sub: small, before it)
+    local function cell(px, pw, label, value, ic, vcol, tip, sub, subcol)
+        local hov = U.mouse_over(px - 4, cy - 3, pw + 8, rh);
+        if hov then dl:AddRectFilled({ px - 6, cy - 3 }, { px + pw + 6, cy + rh - 4 }, U.col({ 1, 1, 1, 0.04 }), 4); end
+        diamond(dl, px + 6, cy + lh * 0.5, 5, U.col(ic));
+        local vw = U.text_w(value);
+        U.text(px + pw - vw, cy, vcol or HUD.text, value);
+        local lx_end = px + pw - vw - 4;
+        if sub then
+            local sw_ = U.text_w(sub) * 0.85;
+            lx_end = lx_end - sw_ - 2;
+            U.text(lx_end + 2, cy + lh * 0.1, subcol or HUD.faint, sub, 0.85);
+        end
+        -- a long label in a narrow cell gets smaller rather than run into the value
+        local lw = U.text_w(label);
+        local room = lx_end - (px + 20) - 4;
+        U.text(px + 20, cy + ((lw > room) and lh * 0.1 or 0), HUD.subtext, label, (lw > room) and math.max(0.7, room / lw) or nil);
         if hov and tip and not ui.drag then imgui.SetTooltip(tip); end
+    end
+    local function row(label, value, ic, vcol, tip)
+        cell(x + pad, iw, label, value, ic, vcol, tip);
         cy = cy + rh;
+    end
+    -- two stats side by side: a / b = { label, value, icon colour, value colour, tip, sub, sub colour }
+    local gap = 14;
+    local hw = (iw - gap) * 0.5;
+    local function pair(a, b2)
+        cell(x + pad, hw, a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+        if b2 then cell(x + pad + hw + gap, hw, b2[1], b2[2], b2[3], b2[4], b2[5], b2[6], b2[7]); end
+        cy = cy + rh;
+    end
+    -- a list of cells, two per row
+    local function pairs_of(list)
+        for i = 1, #list, 2 do pair(list[i], list[i + 1]); end
     end
     local function rule() dl:AddRectFilled({ x + pad, cy + 2 }, { x + pad + iw, cy + 3 }, U.col(VC.line)); cy = cy + 12; end
 
@@ -2450,14 +2515,77 @@ local function draw_attributes(c, x, y, w, h)
         c.detected_gear_store_tp or 0, c.detected_job_store_tp or 0, c.detected_blu_store_tp or 0,
         c.detected_prestige_store_tp or 0, c.roll_store_tp or 0, c.auto_store_tp and '' or '\n(* manual override active)');
     section('TP', HUD.tp);
-    row('Store TP', ('+%d%s'):format(c.store_tp or 0, c.auto_store_tp and '' or '*'), HUD.tp, HUD.tp, stp_tip);
-    row('TP per hit', c.tp_per_hit and tostring(c.tp_per_hit) or '--', HUD.tp);
-    row('Hits per round', c.expected_hits_per_round and ('%g'):format(c.expected_hits_per_round) or '--', HUD.tp);
+    local tier;
     if c.stp_to_next_tier and c.next_round_tier then
-        row(('%d-round WS'):format(c.next_round_tier), ('+%d STP'):format(c.stp_to_next_tier), HUD.tp, HUD.warn,
-            'Store TP needed to reach the next weaponskill in one round fewer');
+        tier = { ('%d-rnd WS'):format(c.next_round_tier), ('+%d'):format(c.stp_to_next_tier), HUD.tp, HUD.warn,
+            ('+%d Store TP reaches the weaponskill in %d rounds (one fewer)'):format(c.stp_to_next_tier, c.next_round_tier) };
     else
-        row('Next tier', '--', HUD.tp, HUD.faint);
+        tier = { 'Next tier', '--', HUD.tp, HUD.faint };
+    end
+    pairs_of({
+        { 'Store TP', ('+%d%s'):format(c.store_tp or 0, c.auto_store_tp and '' or '*'), HUD.tp, HUD.tp, stp_tip },
+        { 'TP/hit', c.tp_per_hit and tostring(c.tp_per_hit) or '--', HUD.tp, nil, 'TP per hit' },
+        { 'Hits/rnd', c.expected_hits_per_round and ('%.2f'):format(c.expected_hits_per_round):gsub('%.?0+$', '') or '--', HUD.tp, nil,
+            'Swings per attack round, with Double / Triple / Quad Attack (each hand rolls its own)' },
+        tier,
+    });
+    rule();
+
+    local raw_gear = c.raw_gear_haste or c.gear_haste or 0;
+    local over = raw_gear > 25;
+    local srcs = c.magic_haste_sources or {};
+    section('HASTE', HUD.haste);
+    local hcells = {
+        { 'Gear', ('%g/25%%%s'):format(raw_gear, c.auto_gear_haste and '' or '*'), HUD.haste, over and HUD.bad or nil,
+            over and ('Gear haste %g%%: %g%% over the 25%% cap (wasted)'):format(raw_gear, raw_gear - 25) or 'Gear haste (cap 25%)' },
+        { 'Magic', ('%s%.1f%%%s'):format(c.haste_estimated and '~' or '', c.magic_haste or 0, c.auto_magic_haste and '' or '*'), HUD.haste, nil,
+            #srcs > 0 and table.concat(srcs, '\n') or 'No haste buffs' },
+        { 'Ability', ('%.0f%%%s'):format(c.ja_haste or 0, c.auto_ja_haste and '' or '*'), HUD.haste, nil, 'Job ability haste (cap 30% on CatsEyeXI)' },
+        { 'Total', ('%.1f%%'):format(c.total_haste or 0), HUD.haste, over and HUD.bad or HUD.haste },
+    };
+    if (c.delayp or 0) ~= 0 then
+        local dp = {};
+        for _, p in ipairs(c.delayp_pieces or {}) do dp[#dp + 1] = p .. '%'; end
+        if (c.delayp or 0) ~= (c.gear_delayp or 0) then dp[#dp + 1] = ("Blitzer's Roll %+d%%"):format(c.delayp - (c.gear_delayp or 0)); end
+        table.insert(hcells, 4, { 'Delay', ('%+d%%'):format(c.delayp), HUD.haste, (c.delayp < 0) and HUD.good or HUD.bad,
+            'Multiplies attack delay AND the delay used for TP per hit\n  ' .. table.concat(dp, '\n  ') });
+    end
+    pairs_of(hcells);
+    rule();
+
+    section('COMBAT', HUD.accent2);
+    pairs_of({
+        { 'Accuracy', c.total_accuracy and tostring(c.total_accuracy) or '--', HUD.accent2, c.total_accuracy and HUD.text or HUD.faint,
+            c.total_accuracy and 'From /checkparam  (/dpstp acc to refresh)' or 'Run /checkparam or /dpstp acc' },
+        { 'Attack', c.total_attack and tostring(c.total_attack) or '--', HUD.accent2 },
+    });
+    -- Double / Triple / Quad Attack (gear + traits + merits + buffs on you)
+    local function ma_cell(label, k, name)
+        local v = c[k];
+        local parts = c.multi_parts and c.multi_parts[k] or {};
+        return { label, v and ('%g%%'):format(v) or '--', HUD.accent2, (v or 0) > 0 and HUD.text or HUD.faint,
+            name .. ' rate' .. (#parts > 0 and ('\n  ' .. table.concat(parts, '\n  ')) or '\nNone') };
+    end
+    local mcells_ = { ma_cell('Double Atk', 'da', 'Double Attack'), ma_cell('Triple Atk', 'ta', 'Triple Attack') };
+    if (c.qa or 0) > 0 then mcells_[#mcells_ + 1] = ma_cell('Quad Atk', 'qa', 'Quadruple Attack'); end
+    pairs_of(mcells_);
+    rule();
+
+    -- base stats (live: what you wear now) and the bonus from gear, buffs and prestige
+    local st = read_stats();
+    section('STATS', HUD.accent2);
+    if #st == 0 then
+        row('Stats', 'unavailable', HUD.accent2, HUD.faint);
+    else
+        local cells = {};
+        for _, e in ipairs(st) do
+            local total = e.base + e.mod;
+            local sub = ('%s%d'):format(e.mod < 0 and '-' or '+', math.abs(e.mod));
+            cells[#cells + 1] = { e.name, tostring(total), HUD.accent2, HUD.text,
+                ('%s  %d\nBase %d (job and level)\n%s %d from gear, buffs and prestige'):format(e.name, total, e.base, e.mod < 0 and '-' or '+', math.abs(e.mod)),
+                sub, e.mod ~= 0 and HUD.accent2 or HUD.faint };
+        end
+        pairs_of(cells);
     end
     rule();
 
@@ -2465,51 +2593,26 @@ local function draw_attributes(c, x, y, w, h)
         -- Hand-to-hand has no Dual Wield; Martial Arts takes its place.
         local mi = c.martial_arts_info or {};
         section('MARTIAL ARTS', HUD.dw);
-        row('Martial Arts', ('-%d delay%s'):format(c.martial_arts or 0, c.auto_martial_arts and '' or '*'), HUD.dw, HUD.dw,
-            ('Trait %d  +  gear %d%s\n/dpstp ma auto|<n> to override'):format(mi.trait or 0, mi.gear or 0,
-                #(mi.pieces or {}) > 0 and ('\n  ' .. table.concat(mi.pieces, '\n  ')) or ''));
-        row('Weapon delay', c.main and tostring(c.main.delay) or '--', HUD.dw);
-        row('TP delay / fist', c.modified_delay_per_hand and tostring(c.modified_delay_per_hand) or '--', HUD.dw, nil,
-            'Hand-to-hand TP per hit uses half of (delay - Martial Arts)');
+        pairs_of({
+            { 'MA', ('-%d%s'):format(c.martial_arts or 0, c.auto_martial_arts and '' or '*'), HUD.dw, HUD.dw,
+                ('Martial Arts: -%d delay\nTrait %d  +  gear %d%s\n/dpstp ma auto|<n> to override'):format(c.martial_arts or 0, mi.trait or 0, mi.gear or 0,
+                    #(mi.pieces or {}) > 0 and ('\n  ' .. table.concat(mi.pieces, '\n  ')) or '') },
+            { 'Wpn delay', c.main and tostring(c.main.delay) or '--', HUD.dw, nil, 'Weapon delay' },
+            { 'TP delay/fist', c.modified_delay_per_hand and tostring(c.modified_delay_per_hand) or '--', HUD.dw, nil,
+                'Hand-to-hand TP per hit uses half of (delay - Martial Arts)' },
+        });
         rule();
     else
         local dw_col, dw_state = U.dw_state(c);
         section('DUAL WIELD', HUD.dw);
         local ti = c.trait_info or {};
-        row('Total', ('%.0f%%'):format(c.total_dw or 0), HUD.dw, HUD.dw,
-            ('Trait %d%% (%s)  +  gear %d'):format(c.trait_dw or 0, ti.source or 'none', c.gear_dw or 0));
-        row('Needed', ('%.0f%%'):format(c.required_dw or 0), HUD.dw, nil,
-            ('Needed = 1 - 0.20 / ((1 - haste %.2f%%) x (1 + delay %+d%%))\nthe DW that brings your delay to the 80%% cap'):format(c.total_haste or 0, c.delayp or 0));
+        pair({ 'Total', ('%.0f%%'):format(c.total_dw or 0), HUD.dw, HUD.dw,
+                ('Trait %d%% (%s)  +  gear %d'):format(c.trait_dw or 0, ti.source or 'none', c.gear_dw or 0) },
+            { 'Needed', ('%.0f%%'):format(c.required_dw or 0), HUD.dw, nil,
+                ('Needed = 1 - 0.20 / ((1 - haste %.2f%%) x (1 + delay %+d%%))\nthe DW that brings your delay to the 80%% cap'):format(c.total_haste or 0, c.delayp or 0) });
         row('Status', dw_state, HUD.dw, dw_col);
         rule();
     end
-
-    local raw_gear = c.raw_gear_haste or c.gear_haste or 0;
-    local over = raw_gear > 25;
-    local srcs = c.magic_haste_sources or {};
-    section('HASTE', HUD.haste);
-    row('Gear', ('%g / 25%%%s'):format(raw_gear, c.auto_gear_haste and '' or '*'), HUD.haste, over and HUD.bad or nil,
-        over and ('%g%% over the cap (wasted)'):format(raw_gear - 25) or nil);
-    row('Magic', ('%s%.1f%%%s'):format(c.haste_estimated and '~' or '', c.magic_haste or 0, c.auto_magic_haste and '' or '*'), HUD.haste, nil,
-        #srcs > 0 and table.concat(srcs, '\n') or 'No haste buffs');
-    row('Ability', ('%.0f%%%s'):format(c.ja_haste or 0, c.auto_ja_haste and '' or '*'), HUD.haste);
-    if (c.delayp or 0) ~= 0 then
-        local dp = {};
-        for _, p in ipairs(c.delayp_pieces or {}) do dp[#dp + 1] = p .. '%'; end
-        if (c.delayp or 0) ~= (c.gear_delayp or 0) then dp[#dp + 1] = ("Blitzer's Roll %+d%%"):format(c.delayp - (c.gear_delayp or 0)); end
-        row('Delay', ('%+d%%'):format(c.delayp), HUD.haste, (c.delayp < 0) and HUD.good or HUD.bad,
-            'Multiplies attack delay AND the delay used for TP per hit\n  ' .. table.concat(dp, '\n  '));
-    end
-    row('Total', ('%.1f%%'):format(c.total_haste or 0), HUD.haste, over and HUD.bad or HUD.haste);
-    rule();
-
-    section('COMBAT', HUD.accent2);
-    row('Accuracy', c.total_accuracy and tostring(c.total_accuracy) or '--', HUD.accent2, c.total_accuracy and HUD.text or HUD.faint,
-        c.total_accuracy and 'From /checkparam  (/dpstp acc to refresh)' or 'Run /checkparam or /dpstp acc');
-    row('Attack', c.total_attack and tostring(c.total_attack) or '--', HUD.accent2);
-    row('Delay', c.attack_round_delay and ('%.0f'):format(c.attack_round_delay) or '--', HUD.accent2);
-    row('Round', c.seconds_per_round and ('%.2fs'):format(c.seconds_per_round) or '--', HUD.accent2);
-    rule();
 
     -- damage taken (gear + prestige II), bg-wiki rules
     local d = defense();
@@ -2517,17 +2620,19 @@ local function draw_attributes(c, x, y, w, h)
     local shield = HUD.good;
     section('DAMAGE TAKEN', shield);
     local gear_list = #d.pieces > 0 and ('\n\nFrom gear:\n' .. table.concat(d.pieces, '\n')) or '\n\nNo damage taken gear on.';
-    row('DT', pct(g.dt), shield, g.dt > 0 and HUD.text or HUD.faint,
-        'Damage taken -% from gear. Counts toward both PDT and MDT.' .. gear_list);
-    row('PDT', pct(d.p_total), shield, d.p_capped >= 50 and HUD.good or nil,
+    local dcells = {};
+    dcells[#dcells + 1] = { 'DT', pct(g.dt), shield, g.dt > 0 and HUD.text or HUD.faint,
+        'Damage taken -% from gear. Counts toward both PDT and MDT.' .. gear_list };
+    dcells[#dcells + 1] = { 'PDT', pct(d.p_total), shield, d.p_capped >= 50 and HUD.good or nil,
         ('Physical damage taken\n  DT %s + PDT %s = %s%s  (cap -50%%)\n  + PDT II %s  (gear %s, PLD prestige %s)\n  = %s  (overall cap -87.5%%)%s'):format(
             pct(g.dt), pct(g.pdt), pct(d.p_capped), d.p_over > 0 and (' - %s%% wasted'):format(d.p_over) or '',
-            pct(g.pdt2 + d.pr_pdt2), pct(g.pdt2), pct(d.pr_pdt2), pct(d.p_total), gear_list));
-    row('MDT', pct(d.m_total), shield, d.m_capped >= 50 and HUD.good or nil,
+            pct(g.pdt2 + d.pr_pdt2), pct(g.pdt2), pct(d.pr_pdt2), pct(d.p_total), gear_list) };
+    dcells[#dcells + 1] = { 'MDT', pct(d.m_total), shield, d.m_capped >= 50 and HUD.good or nil,
         ('Magic damage taken\n  DT %s + MDT %s = %s%s  (cap -50%%)\n  + MDT II %s  (gear %s, RUN prestige %s)\n  = %s  (overall cap -87.5%%)\nShell is not included (its tier can\'t be read); MDB lowers magic damage further.%s'):format(
             pct(g.dt), pct(g.mdt), pct(d.m_capped), d.m_over > 0 and (' - %s%% wasted'):format(d.m_over) or '',
-            pct(g.mdt2 + d.pr_mdt2), pct(g.mdt2), pct(d.pr_mdt2), pct(d.m_total), gear_list));
-    if g.bdt ~= 0 then row('Breath', pct(math.min(50, g.dt + g.bdt)), shield, nil, 'Breath damage taken: DT + BDT, cap -50%'); end
+            pct(g.mdt2 + d.pr_mdt2), pct(g.mdt2), pct(d.pr_mdt2), pct(d.m_total), gear_list) };
+    if g.bdt ~= 0 then dcells[#dcells + 1] = { 'Breath', pct(math.min(50, g.dt + g.bdt)), shield, nil, 'Breath damage taken: DT + BDT, cap -50%' }; end
+    pairs_of(dcells);
 
     rule();
 
@@ -2537,19 +2642,21 @@ local function draw_attributes(c, x, y, w, h)
     local mc = HUD.accent2;
     local mlist = #m.pieces > 0 and ('\n\nFrom gear:\n' .. table.concat(m.pieces, '\n')) or '\n\nNo magic gear on.';
     section('MAGIC', mc);
-    row('Magic Accuracy', ('%+d'):format(m.macc), mc, m.macc ~= 0 and HUD.text or HUD.faint,
+    local mcells = {};
+    mcells[#mcells + 1] = { 'M.Acc', ('%+d'):format(m.macc), mc, m.macc ~= 0 and HUD.text or HUD.faint,
         ('Magic Accuracy from gear %+d, BLU prestige %+d\n+1 skill = +1 MAcc; INT/MND vs the target adds up to +/-30.\nHit rate rises 1%% per MAcc above 50%% (half below), cap 95%%.\nYour skill and stat are not included here.%s'):format(
-            mg.macc, m.pr_macc, mlist));
-    row('Magic Atk. Bonus', ('%+d'):format(m.mab), mc, m.mab ~= 0 and HUD.text or HUD.faint,
+            mg.macc, m.pr_macc, mlist) };
+    mcells[#mcells + 1] = { 'MAB', ('%+d'):format(m.mab), mc, m.mab ~= 0 and HUD.text or HUD.faint,
         ('MAB from gear %+d, BLM prestige %+d\nDamage x (100 + MAB) / (100 + target MDB)  - no cap\nFor example MAB %d on a MDB 0 target = x%.2f%s'):format(
-            mg.mab, m.pr_mab, m.mab, (100 + m.mab) / 100, mlist));
-    row('Magic Damage', ('%+d'):format(mg.mdmg), mc, mg.mdmg ~= 0 and HUD.text or HUD.faint,
-        'Magic Damage+ (the "Magic Dmg." stat) is added straight to the spell\'s base damage,\nbefore any multiplier - so it is worth more on cheap spells, and it is not MAB.' .. mlist);
-    row('Magic Burst Dmg', ('+%d%%'):format(m.mbd_capped), mc, m.mbd_capped > 0 and HUD.text or HUD.faint,
+            mg.mab, m.pr_mab, m.mab, (100 + m.mab) / 100, mlist) };
+    mcells[#mcells + 1] = { 'M.Dmg', ('%+d'):format(mg.mdmg), mc, mg.mdmg ~= 0 and HUD.text or HUD.faint,
+        'Magic Damage+ (the "Magic Dmg." stat) is added straight to the spell\'s base damage,\nbefore any multiplier - so it is worth more on cheap spells, and it is not MAB.' .. mlist };
+    mcells[#mcells + 1] = { 'MB Dmg', ('+%d%%'):format(m.mbd_capped), mc, m.mbd_capped > 0 and HUD.text or HUD.faint,
         ('Magic Burst Damage (gear, Atma, merits) caps at +40%%.\nYou have +%d%%%s.\nThe BLM burst trait (+5%% to +13%%) is added on top of the cap and is not read here.\nSeparate from the burst step bonus: 2-step x1.35, 3-step x1.45, +0.10 per extra step.%s'):format(
-            mg.mbd, m.mbd_wasted > 0 and (' - %d%% over the cap is wasted'):format(m.mbd_wasted) or '', mlist));
-    row('Magic Burst II', ('+%d%%'):format(mg.mbd2), mc, mg.mbd2 > 0 and HUD.text or HUD.faint,
-        'Magic Burst Damage II has no known cap and is not limited by the +40% above.' .. mlist);
+            mg.mbd, m.mbd_wasted > 0 and (' - %d%% over the cap is wasted'):format(m.mbd_wasted) or '', mlist) };
+    mcells[#mcells + 1] = { 'MB Dmg II', ('+%d%%'):format(mg.mbd2), mc, mg.mbd2 > 0 and HUD.text or HUD.faint,
+        'Magic Burst Damage II has no known cap and is not limited by the +40% above.' .. mlist };
+    pairs_of(mcells);
 
     imgui.SetCursorScreenPos({ ox, oy });
     imgui.Dummy({ w - 14, cy - oy + 10 });
@@ -2728,8 +2835,9 @@ end
 
 -- How long a simulation runs: a popup with presets and a typed number.
 -- Call every frame after imgui.OpenPopup(id). Returns the picked number (clamped) or nil.
-local SIM_MINUTES = { 1, 5, 10, 30, 60, 120, 300, 600, 1200, 3000 };
-local SIM_WS_COUNTS = { 500, 1000, 2000, 4000, 10000, 20000, 50000 };
+local SIM_MINUTES = { 1, 5, 10, 30, 60, 120, 300, 600, 1200 };
+local SIM_WS_COUNTS = { 500, 1000, 2000, 4000, 10000, 20000 };
+local SIM_MAX_MIN = 1200;   -- Simulate tab cap (CPU)
 local sim_len_buf = {};
 local function sim_len_popup(id, cur, presets, unit, lo, hi, x, y)
     local pick = nil;
@@ -3955,6 +4063,16 @@ local function draw_best(c, x, y, w, h, mode)
                 .. '10-90%: 8 in 10 minutes fall between these numbers.\n'
                 .. 'Best wins: share of minutes where the best set out-damaged the current one (same rolls).';
         end
+        -- job abilities used on cooldown: which ones the simulation switches on and off
+        local jag = r.best and r.best.sim and r.best.sim.ja and r.best.sim.ja.groups or nil;
+        if tip and jag then
+            local parts = {};
+            for _, g in ipairs(jag) do
+                parts[#parts + 1] = ('%s (%d:%02d every %d:%02d, up %.0f%%)'):format(table.concat(g.names or {}, ' + '),
+                    math.floor(g.dur / 60), g.dur % 60, math.floor(g.recast / 60), g.recast % 60, (g.u or 0) * 100);
+            end
+            tip = tip .. '\nUsed on cooldown from the start of the fight: ' .. table.concat(parts, ', ') .. ' (LSB timings).';
+        end
         U.text(sx, cy + 2, sim.error and HUD.warn or HUD.text, trunc(l1, cx + iw - sx));
         cy = cy + lh + 4;
         if l2 then
@@ -4240,7 +4358,7 @@ local SIM_CONTENT = {
 };
 local SIM_CONTENT_BY = {};
 for _, ct in ipairs(SIM_CONTENT) do SIM_CONTENT_BY[ct.k] = ct; end
-ui.sim = ui.sim or { cfgs = nil, res = nil, ver = 0, res_ver = -1, minutes = 300, loaded_for = nil, fq = { '' } };
+ui.sim = ui.sim or { cfgs = nil, res = nil, ver = 0, res_ver = -1, minutes = 120, loaded_for = nil, fq = { '' } };
 
 local function sim_file() return addon_dir() .. 'dpstp_simcfg_' .. char_key() .. '.txt'; end
 local function sim_new(i)
@@ -4257,7 +4375,7 @@ local function sim_save()
     pcall(function()
         local f = io.open(sim_file(), 'w');
         if f == nil then return; end
-        f:write(('minutes\t%d\n'):format(SM.minutes or 300));
+        f:write(('minutes\t%d\n'):format(SM.minutes or 120));
         for _, cf in ipairs(SM.cfgs) do
             local bl = 'live';
             if cf.buffs ~= nil then
@@ -4284,7 +4402,7 @@ local function sim_load()
         for line in f:lines() do
             local t = {};
             for part in (line .. '\t'):gmatch('([^\t]*)\t') do t[#t + 1] = part; end
-            if t[1] == 'minutes' then SM.minutes = tonumber(t[2]) or 300;
+            if t[1] == 'minutes' then SM.minutes = math.max(1, math.min(SIM_MAX_MIN, tonumber(t[2]) or 120));
             elseif t[1] == 'cfg' and #t >= 10 and #SM.cfgs < SIM_MAX then
                 local cf = { name = t[2], tp = t[3], wss = t[4], ws = (t[6] ~= '') and t[6] or nil,
                     ws_tp = tonumber(t[7]) or 1000, content = SIM_CONTENT_BY[t[8]] and t[8] or 'exp', lv = tonumber(t[9]) };
@@ -4478,7 +4596,7 @@ draw_simulate = function(c, x, y, w, h)
     bx = bx - bw - 10;
     local mk, mw = button('##dpsim_min', SM.minutes .. ' min', bx, false, 'How long each setup fights (click: change). Longer = steadier numbers.');
     if mk then imgui.OpenPopup('##dpsim_minpop'); end
-    local picked = sim_len_popup('##dpsim_minpop', SM.minutes, SIM_MINUTES, 'min', 1, 6000, bx - mw, cy + lh + 8);
+    local picked = sim_len_popup('##dpsim_minpop', SM.minutes, SIM_MINUTES, 'min', 1, SIM_MAX_MIN, bx - mw, cy + lh + 8);
     if picked ~= nil and picked ~= SM.minutes then
         SM.minutes = picked;
         sim_changed();

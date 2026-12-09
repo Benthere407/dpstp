@@ -83,7 +83,10 @@ local FOOD_FLAT = { 'str', 'dex', 'vit', 'agi', 'int', 'mnd', 'chr', 'acc', 'atk
 
 local STATS7 = { 'str', 'dex', 'vit', 'agi', 'int', 'mnd', 'chr' };
 local KEYS = { 'acc', 'atk', 'attp', 'str', 'dex', 'vit', 'agi', 'int', 'mnd', 'chr', 'da', 'ta', 'qa',
-               'crit', 'critdmg', 'wsd', 'store_tp', 'dual_wield', 'haste', 'martial_arts' };
+               'crit', 'critdmg', 'wsd', 'store_tp', 'dual_wield', 'haste', 'martial_arts',
+               'addhit',   -- added damage on every landed melee hit (En-spells, Enlight): not on weaponskills
+               'addround', -- added damage on the first hit of each round (En-spell II)
+               'regain' }; -- TP every 3 seconds
 M.KEYS = KEYS;
 
 -- Slots the search is allowed to change. Weapons and the ranged slot stay as they are.
@@ -361,9 +364,14 @@ function M.start_job(label, fn, done)
     return true;
 end
 function M.cancel_job() if JOB ~= nil then JOB.cancel = true; end end
+-- M.paused: set by the addon each frame (a reason string, e.g. while you fight or the
+-- window is hidden); the job waits without using any CPU. A cancel still goes through.
+M.paused = nil;
 function M.tick()
     local J = JOB;
     if J == nil then return; end
+    J.paused = (not J.cancel) and M.paused or nil;
+    if J.paused then return; end
     slice_start = os.clock();
     local ok, err = coroutine.resume(J.co);
     J.work = J.work + (os.clock() - slice_start);
@@ -392,8 +400,46 @@ local function with_buffs(gear, ctx, slot, which)
     if bf == nil then return gear; end
     local g = ctx[slot];
     if g == nil then g = {}; ctx[slot] = g; end
-    for _, k in ipairs(KEYS) do g[k] = (gear[k] or 0) + (bf[k] or 0); end
+    -- a job-ability phase (M.attach_ja): from the uptime average to on / off
+    local d = ctx._jadelta and ctx._jadelta[which or 'buff'] or nil;
+    if d ~= nil then
+        for _, k in ipairs(KEYS) do g[k] = (gear[k] or 0) + (bf[k] or 0) + (d[k] or 0); end
+    else
+        for _, k in ipairs(KEYS) do g[k] = (gear[k] or 0) + (bf[k] or 0); end
+    end
     return g;
+end
+
+-- Job abilities used on cooldown (ctx.ja_groups, dpbuffs.compute): the search counts
+-- them at their uptime. For the simulation the set is evaluated once for every
+-- on / off combination; e.sim.ja = { groups = { { dur, recast } }, phases = { [mask] = sim } }
+-- (bit i of mask = group i is up). gear = the summed set, evalf = the evaluator used.
+local MAX_JA_GROUPS = 4;
+function M.attach_ja(e, gear, ctx, evalf)
+    local G = ctx.ja_groups;
+    if e == nil or e.sim == nil or G == nil or #G == 0 or #G > MAX_JA_GROUPS then return e; end
+    local save_ja = ctx.ja_haste;
+    local phases, groups = {}, {};
+    for i, g in ipairs(G) do groups[i] = { dur = g.dur, recast = g.recast, u = g.u, names = g.names }; end
+    local ok, err = pcall(function()
+        for mask = 0, 2 ^ #G - 1 do
+            local d, dws, dja = {}, {}, 0;
+            for i, g in ipairs(G) do
+                local on = (math.floor(mask / 2 ^ (i - 1)) % 2 == 1) and 1 or 0;
+                local f = on - g.u;
+                for k, v in pairs(g.add) do d[k] = (d[k] or 0) + f * v; end
+                for k, v in pairs(g.add_ws) do dws[k] = (dws[k] or 0) + f * v; end
+                dja = dja + f * (g.ja or 0);
+            end
+            ctx._jadelta = { buff = d, buff_ws = dws };
+            if ctx.ja_plan and save_ja ~= nil then ctx.ja_haste = save_ja + dja; end
+            local ev = evalf(gear, ctx);
+            phases[mask] = ev and ev.sim or nil;
+        end
+    end);
+    ctx._jadelta, ctx.ja_haste = nil, save_ja;
+    if ok then e.sim.ja = { groups = groups, phases = phases }; end
+    return e;
 end
 
 local function evaluate(gear, ctx)
@@ -416,7 +462,7 @@ local function evaluate(gear, ctx)
     -- haste / dual wield / delay (same rules as compute_calculation)
     local gear_haste = clamp(gear.haste, -100, 25);
     local magic = clamp(ctx.magic_haste, -100, 43.75);
-    local ja = clamp(ctx.ja_haste + (am and am.ja_haste or 0), -25, 25);
+    local ja = clamp(ctx.ja_haste + (am and am.ja_haste or 0), -30, 30);   -- CatsEyeXI: job ability haste caps at 30%
     local total_haste = clamp(gear_haste + magic + ja, -100, 80);
     local dw = 0;
     if ctx.dual then dw = clamp(ctx.trait_dw + gear.dual_wield, 0, 95); end
@@ -528,7 +574,13 @@ local function evaluate(gear, ctx)
         dmg_round = dmg_round + main_swing * (1 + extra_s);
         landed = landed + hit * (1 + extra_s);
     end
-    local tp_round = tp_hit * landed;
+    -- En-spells / Enlight: their damage on every landed hit (no pDIF, no crit)
+    local addhit = gear.addhit or 0;
+    if addhit > 0 then dmg_round = dmg_round + addhit * landed; end
+    local addround = gear.addround or 0;   -- En-spell II: the first hit of a round
+    if addround > 0 then dmg_round = dmg_round + addround * hit; end
+    -- Regain: TP every 3 seconds, so this much per round
+    local tp_round = tp_hit * landed + (gear.regain or 0) / 3 * seconds;
 
     -- weaponskill at ctx.ws_tp. You start each cycle with the TP the last WS gave
     -- back (worked out from the WS gear; else the return last seen in game).
@@ -575,6 +627,7 @@ local function evaluate(gear, ctx)
             qa = clamp((gear.qa or 0) / 100, 0, 1), ta = clamp((gear.ta or 0) / 100, 0, 1), da = clamp((gear.da or 0) / 100, 0, 1),
             oax_m = oaxn(ctx.main), oax_s = ctx.dual and oaxn(ctx.sub) or (ctx.h2h and oaxn(ctx.main)) or nil,
             seconds = seconds, tp_hit = tp_hit, ws_return = ws_return, ws_at = ctx.ws_tp or 1000,
+            addhit = addhit, addround = addround, regain = gear.regain or 0,
             ws_time = ctx.ws_time, ws_fixed = ws_dmg,
         },
     };
@@ -1298,7 +1351,7 @@ function M.build_context(env, c)
     local B = nil;
     ctx.buff, ctx.buff_ws, ctx.buffs = nil, nil, nil;
     if dpbuffs ~= nil then
-        B = dpbuffs.compute(params, env.buff_counts or {}, env.main and env.main.two_handed);
+        B = dpbuffs.compute(params, env.buff_counts or {}, env.main and env.main.two_handed, env.job);
         if not from_base.str then ctx.bare.str = ctx.bare.str - B.live_flat.str; end
         if not from_base.dex then ctx.bare.dex = ctx.bare.dex - B.live_flat.dex; end
         ctx.bare.store_tp = math.max(0, ctx.bare.store_tp - B.live_flat.store_tp);
@@ -1307,6 +1360,10 @@ function M.build_context(env, c)
         ctx.buff, ctx.buff_ws = add, add_ws;
         if B.plan then ctx.magic_haste, ctx.ja_haste = B.mh, B.ja; end
         ctx.buffs = B;
+        -- job abilities used on cooldown (counted at their uptime; the simulation
+        -- switches them on and off: M.attach_ja)
+        ctx.ja_groups = (B.timed and #B.timed > 0) and B.timed or nil;
+        ctx.ja_plan = B.plan;
     end
     local lf = B and B.live_flat or {};
 
@@ -1401,6 +1458,7 @@ function M.build_context(env, c)
     if ctx.ws_auto and dpws and #ctx.ws_options > 0 then ctx.ws_name = auto_ws(ctx, worn); end
     M.ws_weapon_rules(ctx);
     ctx.ws = (dpws and ctx.ws_name) and dpws.LIST[ctx.ws_name] or nil;
+    M.last_ws_name = ctx.ws_name;   -- (the Attributes panel's TP-after-WS estimate)
     return ctx, worn;
 end
 
@@ -1425,6 +1483,9 @@ end
 
 ---------------------------------------------------------------------------- food favourites
 -- Starred foods and the "compare these" list, saved in the addon folder.
+-- Simulation length (Best tabs): defaults and limits, kept low to spare the CPU.
+M.SIM_DEFAULT = { tp = 120, ws = 2000 };
+M.SIM_LIMITS = { tp = { 1, 1200 }, ws = { 100, 20000 } };
 M.params.food_favs = M.params.food_favs or {};
 M.params.food_compare = M.params.food_compare or {};
 local function prefs_file() return ((addon and addon.path) or '') .. 'dpstp_food_prefs.txt'; end
@@ -1434,8 +1495,9 @@ function M.save_food_prefs()
         if f == nil then return; end
         for id in pairs(M.params.food_favs) do f:write(('fav %d\n'):format(id)); end
         for id in pairs(M.params.food_compare) do f:write(('cmp %d\n'):format(id)); end
-        if M.params.sim_minutes then f:write(('simmin %d\n'):format(M.params.sim_minutes)); end
-        if M.params.sim_ws then f:write(('simws %d\n'):format(M.params.sim_ws)); end
+        -- simulation length: only when changed from the default
+        if M.params.sim_minutes and M.params.sim_minutes ~= M.SIM_DEFAULT.tp then f:write(('simmin %d\n'):format(M.params.sim_minutes)); end
+        if M.params.sim_ws and M.params.sim_ws ~= M.SIM_DEFAULT.ws then f:write(('simws %d\n'):format(M.params.sim_ws)); end
         f:close();
     end);
 end
@@ -1448,8 +1510,8 @@ function M.load_food_prefs()
             id = tonumber(id);
             if id and k == 'fav' then M.params.food_favs[id] = true; end
             if id and k == 'cmp' then M.params.food_compare[id] = true; end
-            if id and k == 'simmin' then M.params.sim_minutes = math.max(1, math.min(6000, id)); end
-            if id and k == 'simws' then M.params.sim_ws = math.max(100, math.min(100000, id)); end
+            if id and k == 'simmin' then M.params.sim_minutes = math.max(M.SIM_LIMITS.tp[1], math.min(M.SIM_LIMITS.tp[2], id)); end
+            if id and k == 'simws' then M.params.sim_ws = math.max(M.SIM_LIMITS.ws[1], math.min(M.SIM_LIMITS.ws[2], id)); end
         end
         f:close();
     end);
@@ -2366,7 +2428,9 @@ function M.calculate(c, mode)
                 if wr ~= nil and wr.ctx.ws_name == ctx.ws_name and wr.ctx.ws_tp == ctx.ws_tp and wr.ctx.food_id == ch.id then
                     ctx.ws_fixed, ctx.ws_fixed_from, ctx.ws_sim = wr.best.ws_dmg, 'best WS set', wr.best.sim;
                 else
-                    local we = evaluate_ws(sum_assign(start, ctx), ctx);
+                    local wg = sum_assign(start, ctx);
+                    local we = evaluate_ws(wg, ctx);
+                    if ctx.ja_groups then M.attach_ja(we, wg, ctx, evaluate_ws); end
                     ctx.ws_fixed, ctx.ws_fixed_from, ctx.ws_sim = we.ws_dmg, 'current gear', we.sim;
                 end
             end
@@ -2448,6 +2512,14 @@ function M.calculate(c, mode)
             M.states.am.result = lv and lv.result or nil;
         end
 
+        -- job abilities on cooldown: the simulation switches them on and off
+        if ctx.ja_groups then
+            use_food({ id = cur_food_id, stats = cur_food });
+            M.attach_ja(cur_eval, sum_assign(start, ctx), ctx, ctx.eval);
+            use_food(best_food);
+            M.attach_ja(best_eval, sum_assign(best, ctx), ctx, ctx.eval);
+        end
+
         local changes = {};
         for _, slot in ipairs(SEARCH_SLOTS) do
             local a, b = start[slot], best[slot];
@@ -2500,8 +2572,8 @@ end
 -- Simulates the current and the best set swing by swing (same random numbers for
 -- both, so the comparison is fair). TP tab: M.params.sim_minutes minutes of melee
 -- with weaponskills; WS tab: M.params.sim_ws weaponskills.
-M.params.sim_minutes = M.params.sim_minutes or 300;
-M.params.sim_ws = M.params.sim_ws or 4000;
+M.params.sim_minutes = M.params.sim_minutes or M.SIM_DEFAULT.tp;
+M.params.sim_ws = M.params.sim_ws or M.SIM_DEFAULT.ws;
 
 -- Enemy uncertainty. The enemy is an estimate: what if it is 5 levels higher or
 -- lower, or has high evasion / high defense? Each case gets its own best set (a
@@ -2750,7 +2822,6 @@ end
 
 -- Change how long the Best tab's simulation runs (kind 'tp': minutes, 'ws':
 -- weaponskills), save it, and re-run the simulation on the results shown now.
-M.SIM_LIMITS = { tp = { 1, 6000 }, ws = { 100, 100000 } };
 function M.set_sim_length(kind, n)
     local lim = M.SIM_LIMITS[kind];
     n = math.floor(tonumber(n) or 0);
@@ -2930,7 +3001,9 @@ function M.sim_config(c, cfg)
         x = x2;
         x.eval = evaluate_ws;
         if x.ws == nil then error(('No weaponskill: %s is not one your WS set\'s weapon can use.'):format(tostring(cfg.ws or 'auto'))); end
-        local ews = evaluate_ws(sum_assign(wa, x), x);
+        local wsum = sum_assign(wa, x);
+        local ews = evaluate_ws(wsum, x);
+        if x.ja_groups then M.attach_ja(ews, wsum, x, evaluate_ws); end
         -- the TP set, doing that weaponskill in the WS set
         local ta = cfg_assign(cfg.tp_set);
         local y = clone(ctx);
@@ -2941,10 +3014,12 @@ function M.sim_config(c, cfg)
         y.eval = evaluate;
         y.am_plan = nil;
         y.ws_fixed, y.ws_fixed_from, y.ws_sim = ews.ws_dmg, 'WS set', ews.sim;
-        local etp = evaluate(sum_assign(ta, y), y);
+        local tsum = sum_assign(ta, y);
+        local etp = evaluate(tsum, y);
+        if y.ja_groups then M.attach_ja(etp, tsum, y, evaluate); end
         local sim = nil;
         if dpsim ~= nil then
-            sim = dpsim.run_tp(etp.sim, ews.sim, cfg.minutes or P.sim_minutes or 300, cfg.seed or 7, dpws);
+            sim = dpsim.run_tp(etp.sim, ews.sim, cfg.minutes or P.sim_minutes or M.SIM_DEFAULT.tp, cfg.seed or 7, dpws);
         end
         local note = nil;
         if cfg.ws ~= nil and x.ws_name ~= cfg.ws then

@@ -790,7 +790,9 @@ local function get_item_dual_wield(res)
     if res == nil then return 0; end
 
     local id = tonumber(res.Id) or 0;
-    -- The server's own item data is the most reliable source.
+    -- CatsEyeXI server stats first (every listed item: a missing stat is 0)
+    local sv = dpbest and dpbest.server_stats and dpbest.server_stats[id] or nil;
+    if sv ~= nil then return tonumber(sv.dual_wield) or 0; end
     if lsb_dual_wield_items[id] ~= nil then
         return lsb_dual_wield_items[id];
     end
@@ -1169,11 +1171,14 @@ local function get_item_store_tp(res)
     -- Resource descriptions contain both values, so generic max-value parsing
     -- incorrectly reads +20 everywhere. DPSTP intentionally uses the normal
     -- always-active value only.
+    local sid = tonumber(res.Id) or 0;
+    -- CatsEyeXI server stats first (every listed item: a missing stat is 0)
+    local sv = dpbest and dpbest.server_stats and dpbest.server_stats[sid] or nil;
+    if sv ~= nil then return tonumber(sv.store_tp) or 0; end
     local item_name = get_resource_text(res, 'Name'):lower();
     if item_name == 'rose strap' then
         return 4;
     end
-    local sid = tonumber(res.Id) or 0;
     if lsb_store_tp_items[sid] ~= nil then
         return lsb_store_tp_items[sid];
     end
@@ -1197,14 +1202,13 @@ end
 local function get_item_haste(res)
     if res == nil then return 0; end
 
-    -- CatsEyeXI server stats first (every listed item: a missing stat is 0), then
-    -- LSB item data (exact, includes negative haste on heavy armour), then the text.
+    -- CatsEyeXI server stats first (every listed item: a missing stat is 0), then the
+    -- item's own text (what the CatsEyeXI client shows), then LSB item data only for
+    -- negative haste (heavy armour; its text has no "Haste+"). LSB's positive values
+    -- are retail numbers: CatsEyeXI changed many (Jokushu Haidate 5%, not LSB's 20%).
     local hid = tonumber(res.Id) or 0;
     local sv = dpbest and dpbest.server_stats and dpbest.server_stats[hid] or nil;
     if sv ~= nil then return tonumber(sv.haste) or 0; end
-    if lsb_gear_haste_items[hid] ~= nil then
-        return lsb_gear_haste_items[hid] / 100;
-    end
 
     local haste = 0;
 
@@ -1220,6 +1224,9 @@ local function get_item_haste(res)
     for _, field in ipairs(fields) do
         local v = extract_haste_from_text(get_resource_text(res, field));
         if v > haste then haste = v; end
+    end
+    if haste == 0 and (lsb_gear_haste_items[hid] or 0) < 0 then
+        haste = lsb_gear_haste_items[hid] / 100;
     end
 
     return haste;
@@ -2334,11 +2341,15 @@ function EX.fixed_job_martial_arts(job_id, level)
 end
 
 -- Sum of a per-item table over everything worn.
-function EX.sum_worn(tbl)
+function EX.sum_worn(tbl, srv_key)
     local total, pieces = 0, {};
+    local SV = srv_key and dpbest and dpbest.server_stats or nil;
     for slot = 0, 15 do
         local _, res = get_equipped_item(slot);
         local v = res and tbl[res.Id or 0] or nil;
+        -- CatsEyeXI server stats win when the item is listed there (a missing stat is 0)
+        local sv = (SV and res) and SV[tonumber(res.Id) or 0] or nil;
+        if sv ~= nil then v = tonumber(sv[srv_key]); if v == 0 then v = nil; end end
         if v ~= nil then
             total = total + v;
             pieces[#pieces + 1] = ('%s %+d'):format(get_resource_text(res, 'Name'), v);
@@ -2355,7 +2366,7 @@ function EX.detect_martial_arts()
         trait = math.max(EX.fixed_job_martial_arts(player:GetMainJob() or 0, player:GetMainJobLevel() or 0),
                          EX.fixed_job_martial_arts(player:GetSubJob() or 0, player:GetSubJobLevel() or 0));
     end
-    local gear, pieces = EX.sum_worn(EX.MARTIAL_ARTS_ITEMS);
+    local gear, pieces = EX.sum_worn(EX.MARTIAL_ARTS_ITEMS, 'martial_arts');
     return trait + gear, { trait = trait, gear = gear, pieces = pieces };
 end
 
@@ -2655,7 +2666,7 @@ local function detect_haste_buffs(main)
         ja = add(ja, ('Last Resort (Desperate Blows x%d)'):format(state.desperate_blows), 2.0 * state.desperate_blows, false);
     end
 
-    return clamp(magic, -100, 43.75), clamp(ja, -25, 25), sources, est;
+    return clamp(magic, -100, 43.75), clamp(ja, -30, 30), sources, est;
 end
 
 local function detect_magic_haste()
@@ -2779,6 +2790,84 @@ local function update_ws_return()
     state.last_tp = current_tp;
 end
 
+-- Double / Triple / Quad Attack on you now: worn gear (dpbest item stats, augments
+-- included) + job traits and merits (dpchar) + the buffs on you (dpbuffs). Traits are
+-- re-read every 5 s or when your jobs change.
+local ma_trait_cache = { key = nil, t = -100, v = nil };
+EX.live_multi = function()
+    local out = { da = 0, ta = 0, qa = 0, parts = { da = {}, ta = {}, qa = {} } };
+    local function add(k, v, from)
+        if v == nil or v == 0 then return; end
+        out[k] = out[k] + v;
+        table.insert(out.parts[k], ('%s %+g'):format(from, v));
+    end
+    -- gear
+    if dpbest ~= nil and dpbest.item_stats ~= nil then
+        local g = { da = 0, ta = 0, qa = 0 };
+        for slot = 0, 15 do
+            local item, res = get_equipped_item(slot);
+            if res ~= nil then
+                local ok, st = pcall(dpbest.item_stats, item, res, tonumber(res.Id) or 0);
+                if ok and type(st) == 'table' then
+                    for k in pairs(g) do g[k] = g[k] + (tonumber(st[k]) or 0); end
+                end
+            end
+        end
+        for k, v in pairs(g) do add(k, v, 'Gear'); end
+    end
+    -- job traits + merits
+    local C = EX.dpchar;
+    local mj, ml, sj, sl;
+    pcall(function()
+        local p = AshitaCore:GetMemoryManager():GetPlayer();
+        mj, ml, sj, sl = p:GetMainJob(), p:GetMainJobLevel(), p:GetSubJob(), p:GetSubJobLevel();
+    end);
+    if C ~= nil and mj ~= nil then
+        local key = ('%s/%s/%s/%s'):format(mj, ml, sj, sl);
+        local now = os.clock();
+        if ma_trait_cache.key ~= key or now - ma_trait_cache.t > 5 then
+            local blu = nil;
+            if mj == JOB_BLU or sj == JOB_BLU then
+                local okb, spells = pcall(get_set_blu_spells);
+                if okb and type(spells) == 'table' then blu = C.blu_traits(spells); end
+            end
+            local okt, tr = pcall(C.traits, mj, ml, sj, sl, blu);
+            local okm, me = pcall(C.merit_bonus, mj);
+            ma_trait_cache.v = { tr = okt and tr or {}, me = okm and me or {} };
+            ma_trait_cache.key, ma_trait_cache.t = key, now;
+        end
+        for _, k in ipairs({ 'da', 'ta', 'qa' }) do
+            add(k, tonumber(ma_trait_cache.v.tr[k]) or 0, 'Job trait');
+            add(k, tonumber(ma_trait_cache.v.me[k]) or 0, 'Merits');
+        end
+    end
+    -- buffs on you (Fighter's Roll, Saber Dance ...)
+    local B = dpbest and dpbest.dpbuffs or nil;
+    if B ~= nil then
+        local okc, counts = pcall(player_buff_counts);
+        local active = (okc and B.active) and B.active(counts or {}) or {};
+        local JA = { [1] = 'WAR', [2] = 'MNK', [3] = 'WHM', [4] = 'BLM', [5] = 'RDM', [6] = 'THF', [7] = 'PLD', [8] = 'DRK', [9] = 'BST',
+            [10] = 'BRD', [11] = 'RNG', [12] = 'SAM', [13] = 'NIN', [14] = 'DRG', [15] = 'SMN', [16] = 'BLU', [17] = 'COR', [18] = 'PUP',
+            [19] = 'DNC', [20] = 'SCH', [21] = 'GEO', [22] = 'RUN' };
+        for k in pairs(active) do
+            local e = B.BY_KEY[k];
+            if e and not e.enemy and not e.ws then
+                local ef = B.effect(e, dpbest.params and dpbest.params.buff_vals or nil, JA[mj or 0]);
+                for _, s in ipairs({ 'da', 'ta', 'qa' }) do add(s, ef[s] or 0, e.n); end
+            end
+        end
+    end
+    return out;
+end
+
+-- extra swings a hand gets from Quad / Triple / Double Attack (LSB rolls QA, then TA, then DA)
+local function multi_extra(m)
+    local q = clamp((m.qa or 0) / 100, 0, 1);
+    local t = clamp((m.ta or 0) / 100, 0, 1);
+    local d = clamp((m.da or 0) / 100, 0, 1);
+    return q * 3 + (1 - q) * t * 2 + (1 - q) * (1 - t) * d;
+end
+
 local function compute_calculation()
     local main = get_weapon_info(0);
     local sub  = get_weapon_info(1);
@@ -2829,11 +2918,11 @@ local function compute_calculation()
     local gear_dw  = clamp(current_gear_dw, 0, 95);
     local total_dw = clamp(trait_dw + gear_dw, 0, 95);
     local raw_gear_haste = state.auto_gear_haste and detected_gear_haste or state.gear_haste;
-    -- LandSandBoat: gear 25% cap (no floor), magic -100..43.75%, job abilities -25..25%.
+    -- LandSandBoat: gear 25% cap (no floor), magic -100..43.75%; job abilities -30..30% (CatsEyeXI; LSB 25%).
     local gear_haste  = clamp(raw_gear_haste, -100, 25);
     local raw_magic_haste = state.auto_magic_haste and detected_magic_haste or state.magic_haste;
     local magic_haste = clamp(raw_magic_haste, -100, 43.75);
-    local ja_haste = clamp(state.auto_ja_haste and detected_ja_haste or (state.ja_haste or 0), -25, 25);
+    local ja_haste = clamp(state.auto_ja_haste and detected_ja_haste or (state.ja_haste or 0), -30, 30);
     local total_haste = clamp(gear_haste + magic_haste + ja_haste, -100, 80);
 
     -- Delay = (main + sub) x (1 - DW) x max(0.20, 1 - haste), never below 20% of
@@ -2920,6 +3009,16 @@ local function compute_calculation()
         return result;
     end
 
+    -- Double / Triple / Quad Attack (each hand rolls its own, LSB)
+    do
+        local okm, m = pcall(EX.live_multi);
+        if okm and m then
+            result.da, result.ta, result.qa, result.multi_parts = m.da, m.ta, m.qa, m.parts;
+            result.multi_extra = multi_extra(m);
+        end
+    end
+    local mx = result.multi_extra or 0;
+
     if result.dual_wielding then
         -- BG-Wiki Dual Wield:
         -- ((Delay1 + Delay2) * (1-DW)) / 2 gives modified delay per hand.
@@ -2935,6 +3034,7 @@ local function compute_calculation()
         local base_tp = base_tp_from_delay(avg_modified_delay);
         local tp_hit  = tp_with_stp(base_tp, result.store_tp);
         local expected_hits, multiattack_model = expected_round_hits(main, sub);
+        if multiattack_model == nil then expected_hits = 2 * (1 + mx); end   -- (OaX weapons: their own model)
         local tp_round = tp_hit * expected_hits;
 
         result.expected_hits_per_round = expected_hits;
@@ -2967,7 +3067,7 @@ local function compute_calculation()
 
         local base_tp = base_tp_from_delay(avg_modified_delay);
         local tp_hit  = tp_with_stp(base_tp, result.store_tp);
-        local expected_hits = 2.0;
+        local expected_hits = 2 * (1 + mx);   -- both fists, each with its own multi-attack roll
         result.h2h = true;
 
         result.expected_hits_per_round = expected_hits;
@@ -2990,6 +3090,7 @@ local function compute_calculation()
         local base_tp = base_tp_from_delay(tp_delay);
         local tp_hit  = tp_with_stp(base_tp, result.store_tp);
         local expected_hits, multiattack_model = expected_round_hits(main, nil);
+        if multiattack_model == nil then expected_hits = 1 + mx; end
 
         result.expected_hits_per_round = expected_hits;
         result.multiattack_model = multiattack_model;
@@ -3005,6 +3106,51 @@ local function compute_calculation()
         result.seconds_per_round = attack_delay / 60;
         result.seconds_to_1000 =
             result.rounds_to_1000 * result.seconds_per_round;
+    end
+
+    -- to 1000 TP from 0 TP and from what your last weaponskill left you. Until a WS has
+    -- been seen, the TP a WS gives back is estimated (LSB): the first hit (and the off
+    -- hand / second fist) gives a full melee hit's TP, every other hit 10 x Store TP;
+    -- every hit assumed to land.
+    if (result.tp_per_round or 0) > 0 and result.seconds_per_round then
+        local tpr = math.max(1, result.tp_per_round);
+        result.rounds_from_zero = math.ceil(1000 / tpr);
+        result.seconds_from_zero = result.rounds_from_zero * result.seconds_per_round;
+        local ret = result.ws_return;
+        if ret == nil then
+            local W = dpbest and dpbest.dpws or nil;
+            local wname = dps_state.last_ws and dps_state.last_ws.name or nil;
+            if W == nil or wname == nil or W.LIST[wname] == nil then
+                wname = (dpbest and dpbest.params and dpbest.params.ws_name) or (dpbest and dpbest.last_ws_name) or nil;
+            end
+            if W ~= nil and (wname == nil or W.LIST[wname] == nil) and dpbest.ws_options then
+                -- not known yet (no WS used, no Calculate): the highest-level physical WS
+                -- your job has for this weapon
+                pcall(function()
+                    local p = AshitaCore:GetMemoryManager():GetPlayer();
+                    local job = W.JOB_ABBR[p:GetMainJob()];
+                    local best_lv = -1;
+                    for _, n in ipairs(dpbest.ws_options(dpbest.weapon_type(main), job, p:GetMainJobLevel())) do
+                        local e = W.LIST[n];
+                        local lv = (e and (e.c == 'P' or e.c == 'H')) and (tonumber(W.job_level(e, job)) or 0) or -1;
+                        if lv > best_lv then best_lv, wname = lv, n; end
+                    end
+                end);
+            end
+            local ws = (W and wname) and W.LIST[wname] or nil;
+            local tph = result.tp_per_hit or 0;
+            if ws ~= nil and (ws.c == nil or ws.c == 'P' or ws.c == 'H') then
+                local off = (result.dual_wielding or result.h2h) and 1 or 0;
+                local extra = math.max(0, math.min(result.multi_extra or 0, 8 - (ws.h or 1) - off));
+                ret = tph * (1 + off) + ((ws.h or 1) - 1 + extra) * 10 * (1 + (result.store_tp or 0) / 100);
+            else
+                ret = tph;
+            end
+            ret = math.floor(ret);
+            result.ws_return_est, result.ws_return_est_name = ret, ws and wname or nil;
+        end
+        result.rounds_after_ws = math.ceil(math.max(0, 1000 - ret) / tpr);
+        result.seconds_after_ws = result.rounds_after_ws * result.seconds_per_round;
     end
 
     -- Find the next lower attack-round tier and the minimum extra STP
@@ -3123,7 +3269,7 @@ local function print_haste_check()
         print(chat.message('  Buff: ' .. src));
     end
     print(chat.message(('  Magic haste: %g%%  (cap 43.75%%)%s'):format(c.magic_haste or 0, c.auto_magic_haste and '' or '  [manual]')));
-    print(chat.message(('  Job ability haste: %g%%  (cap 25%%)%s'):format(c.ja_haste or 0, c.auto_ja_haste and '' or '  [manual]')));
+    print(chat.message(('  Job ability haste: %g%%  (cap 30%%)%s'):format(c.ja_haste or 0, c.auto_ja_haste and '' or '  [manual]')));
     if (c.delayp or 0) ~= 0 then
         print(chat.message(('  Delay %%: %+d%%  (gear %+d%%: %s)  - also changes TP per hit'):format(
             c.delayp, c.gear_delayp or 0, table.concat(c.delayp_pieces or {}, ', '))));
@@ -3650,7 +3796,7 @@ ashita.events.register('command', 'command_cb', function (e)
         stp    = { 'store_tp',    'auto_store_tp',    'Store TP',         0, 999 },
         haste  = { 'gear_haste',  'auto_gear_haste',  'Gear Haste',       0, 100 },
         magic  = { 'magic_haste', 'auto_magic_haste', 'Magic Haste',    -100, 43.75 },
-        jahaste = { 'ja_haste',   'auto_ja_haste',    'Job Ability Haste', -25, 25 },
+        jahaste = { 'ja_haste',   'auto_ja_haste',    'Job Ability Haste', -30, 30 },
     };
 
     local o = overrides[cmd];
@@ -3893,7 +4039,12 @@ ashita.events.register('command', 'command_cb', function (e)
             if m and dpbest.set_sim_length then dpbest.set_sim_length('tp', m); end
             if n and dpbest.set_sim_length then dpbest.set_sim_length('ws', n); end
             print(chat.header(addon.name):append(chat.message(('Best set simulation: %d minutes (TP), %d weaponskills (WS)'):format(
-                P.sim_minutes or 300, P.sim_ws or 4000))));
+                P.sim_minutes or 120, P.sim_ws or 2000))));
+            return;
+        elseif sub_cmd == 'pause' then
+            local v = (args[4] or ''):lower();
+            if v == 'on' or v == 'off' then P.pause_busy = (v == 'on'); end
+            print(chat.header(addon.name):append(chat.message('Calculations pause while you fight or the window is hidden: ' .. ((P.pause_busy ~= false) and 'on' or 'off'))));
             return;
         elseif sub_cmd == 'robust' then
             local v = (args[4] or ''):lower();
@@ -3934,71 +4085,87 @@ ashita.events.register('command', 'command_cb', function (e)
             print(chat.header(addon.name):append(chat.error('A calculation is already running: wait for it (or press Cancel).')));
             return;
         end
-        local r = (dpbest.calculate_all or dpbest.calculate)(get_calculation(true), mode);
-        if r == nil then
-            print(chat.header(addon.name):append(chat.error(dpbest.states[mode].error or 'Could not calculate.')));
-            return;
-        end
-        if mode == 'ws' then
-            print(chat.header(addon.name):append(chat.message(('Best WS set (%s @ %d TP): %.0f -> %.0f damage (%+.1f%%)'):format(
-                r.ctx.ws_name or '?', r.ctx.ws_tp, r.current.ws_dmg, r.best.ws_dmg, r.gain))));
-        else
-            print(chat.header(addon.name):append(chat.message(('Best TP set: %.0f -> %.0f DPS (%+.1f%%)'):format(r.current.dps, r.best.dps, r.gain))));
-        end
-        local sim = r.sim;
-        if sim ~= nil and sim.error == nil then
-            print(chat.header(addon.name):append(chat.message(('Simulated: %.0f -> %.0f (10-90%%: %.0f-%.0f), best set wins %.0f%% of %s'):format(
-                sim.cur.mean, sim.best.mean, sim.best.p10, sim.best.p90, sim.win * 100, mode == 'ws' and 'weaponskills' or 'minutes'))));
-        end
-        local up = r.upgrades;
-        if up ~= nil and up.error ~= nil then
-            print(chat.header(addon.name):append(chat.error('Upgrades: ' .. up.error)));
-        elseif up ~= nil then
-            local unit = mode == 'ws' and 'damage' or 'DPS';
-            if #up.singles == 0 then
-                print(chat.header(addon.name):append(chat.message('Upgrades: nothing in the gear list beats your best set.')));
+        -- the search runs in the background (a slice per frame) and prints when it is done
+        local calc_in = get_calculation(true);
+        local function report(r)
+            if mode == 'ws' then
+                print(chat.header(addon.name):append(chat.message(('Best WS set (%s @ %d TP): %.0f -> %.0f damage (%+.1f%%)'):format(
+                    r.ctx.ws_name or '?', r.ctx.ws_tp, r.current.ws_dmg, r.best.ws_dmg, r.gain))));
             else
-                print(chat.header(addon.name):append(chat.message(('Upgrades (gear you don\'t have, %s, mode %s):'):format(
-                    unit, P.gear_mode))));
-                for _, u in ipairs(up.singles) do
-                    print(chat.header(addon.name):append(chat.message('  ' .. dpbest.describe_upgrade(u))));
-                end
-                print(chat.header(addon.name):append(chat.message(('  Best in slot with everything: %.0f %s (%+.1f%%), %d piece%s you don\'t have.'):format(
-                    up.bis.dps, unit, up.bis.pct, #up.bis.missing, #up.bis.missing == 1 and '' or 's'))));
-                if up.plan and #up.plan > 0 then
-                    print(chat.header(addon.name):append(chat.message('  Upgrade path (in order, each on top of the ones before):')));
-                    for i, st in ipairs(up.plan) do
-                        print(chat.header(addon.name):append(chat.message(('    %d. %s: %s %+.1f%% -> total %+.1f%% [%s]'):format(
-                            i, (dpbest.SLOT_NAME[st.slot] or '?'):gsub(' %d$', ''), st.item.name, st.pct, st.total_pct, st.diff_word or '?'))));
+                print(chat.header(addon.name):append(chat.message(('Best TP set: %.0f -> %.0f DPS (%+.1f%%)'):format(r.current.dps, r.best.dps, r.gain))));
+            end
+            local sim = r.sim;
+            if sim ~= nil and sim.error == nil then
+                print(chat.header(addon.name):append(chat.message(('Simulated: %.0f -> %.0f (10-90%%: %.0f-%.0f), best set wins %.0f%% of %s'):format(
+                    sim.cur.mean, sim.best.mean, sim.best.p10, sim.best.p90, sim.win * 100, mode == 'ws' and 'weaponskills' or 'minutes'))));
+            end
+            local up = r.upgrades;
+            if up ~= nil and up.error ~= nil then
+                print(chat.header(addon.name):append(chat.error('Upgrades: ' .. up.error)));
+            elseif up ~= nil then
+                local unit = mode == 'ws' and 'damage' or 'DPS';
+                if #up.singles == 0 then
+                    print(chat.header(addon.name):append(chat.message('Upgrades: nothing in the gear list beats your best set.')));
+                else
+                    print(chat.header(addon.name):append(chat.message(('Upgrades (gear you don\'t have, %s, mode %s):'):format(
+                        unit, P.gear_mode))));
+                    for _, u in ipairs(up.singles) do
+                        print(chat.header(addon.name):append(chat.message('  ' .. dpbest.describe_upgrade(u))));
+                    end
+                    print(chat.header(addon.name):append(chat.message(('  Best in slot with everything: %.0f %s (%+.1f%%), %d piece%s you don\'t have.'):format(
+                        up.bis.dps, unit, up.bis.pct, #up.bis.missing, #up.bis.missing == 1 and '' or 's'))));
+                    if up.plan and #up.plan > 0 then
+                        print(chat.header(addon.name):append(chat.message('  Upgrade path (in order, each on top of the ones before):')));
+                        for i, st in ipairs(up.plan) do
+                            print(chat.header(addon.name):append(chat.message(('    %d. %s: %s %+.1f%% -> total %+.1f%% [%s]'):format(
+                                i, (dpbest.SLOT_NAME[st.slot] or '?'):gsub(' %d$', ''), st.item.name, st.pct, st.total_pct, st.diff_word or '?'))));
+                        end
                     end
                 end
             end
-        end
-        local wp = r.weapons;
-        if wp ~= nil and wp.error ~= nil then
-            print(chat.header(addon.name):append(chat.error('Weapons: ' .. wp.error)));
-        elseif wp ~= nil then
-            if #wp.list == 0 and #(wp.subs or {}) == 0 then
-                print(chat.header(addon.name):append(chat.message(('Weapons: none of %d beats %s.'):format(wp.count, wp.cur.name))));
-            else
-                print(chat.header(addon.name):append(chat.message(('Weapons (vs %s, %s):'):format(wp.cur.name, wp.cur.ws or 'no WS'))));
-                for _, s in ipairs(wp.list) do
-                    print(chat.header(addon.name):append(chat.message('  ' .. dpbest.describe_weapon(s, 'Main'))));
+            local wp = r.weapons;
+            if wp ~= nil and wp.error ~= nil then
+                print(chat.header(addon.name):append(chat.error('Weapons: ' .. wp.error)));
+            elseif wp ~= nil then
+                if #wp.list == 0 and #(wp.subs or {}) == 0 then
+                    print(chat.header(addon.name):append(chat.message(('Weapons: none of %d beats %s.'):format(wp.count, wp.cur.name))));
+                else
+                    print(chat.header(addon.name):append(chat.message(('Weapons (vs %s, %s):'):format(wp.cur.name, wp.cur.ws or 'no WS'))));
+                    for _, s in ipairs(wp.list) do
+                        print(chat.header(addon.name):append(chat.message('  ' .. dpbest.describe_weapon(s, 'Main'))));
+                    end
+                    if wp.owned_best and wp.owned_best.item.db == nil then
+                        print(chat.header(addon.name):append(chat.message('  Best of yours: ' .. dpbest.describe_weapon(wp.owned_best, 'Main'))));
+                    end
+                    for _, s in ipairs(wp.subs or {}) do
+                        print(chat.header(addon.name):append(chat.message('  ' .. dpbest.describe_weapon(s, 'Off hand'))));
+                    end
                 end
-                if wp.owned_best and wp.owned_best.item.db == nil then
-                    print(chat.header(addon.name):append(chat.message('  Best of yours: ' .. dpbest.describe_weapon(wp.owned_best, 'Main'))));
+                if wp.bis then
+                    print(chat.header(addon.name):append(chat.message(('  Best in slot with weapons: %s (%s) %+.1f%%, %d armour piece%s you don\'t have.'):format(
+                        wp.bis.item and wp.bis.item.name or wp.cur.name, wp.bis.ws or 'no WS', wp.bis.pct, #wp.bis.missing, #wp.bis.missing == 1 and '' or 's'))));
                 end
-                for _, s in ipairs(wp.subs or {}) do
-                    print(chat.header(addon.name):append(chat.message('  ' .. dpbest.describe_weapon(s, 'Off hand'))));
-                end
-            end
-            if wp.bis then
-                print(chat.header(addon.name):append(chat.message(('  Best in slot with weapons: %s (%s) %+.1f%%, %d armour piece%s you don\'t have.'):format(
-                    wp.bis.item and wp.bis.item.name or wp.cur.name, wp.bis.ws or 'no WS', wp.bis.pct, #wp.bis.missing, #wp.bis.missing == 1 and '' or 's'))));
             end
         end
         if sub_cmd == 'equip' or sub_cmd == 'apply' then
             print(chat.header(addon.name):append(chat.message('dpstp only shows the best set - change your gear yourself.')));
+        end
+        local function work() (dpbest.calculate_all or dpbest.calculate)(calc_in, mode); end
+        local function done(ok, err)
+            local r = ok and dpbest.states[mode].result or nil;
+            if r == nil then
+                local msg = (not ok and tostring(err):gsub('^[^:]*:%d+: ', '')) or dpbest.states[mode].error or 'Could not calculate.';
+                if not ok and dpbest.states[mode] then dpbest.states[mode].error = msg; end
+                print(chat.header(addon.name):append(chat.error(msg)));
+                return;
+            end
+            report(r);
+        end
+        if dpbest.start_job and dpbest.start_job(mode == 'ws' and 'Calculating the best WS set' or 'Calculating the best TP set', work, done) then
+            print(chat.header(addon.name):append(chat.message('Calculating in the background: the result will be printed here when it is done.')));
+        else
+            local ok, err = pcall(work);
+            done(ok, err);
         end
         return;
     end
@@ -4483,7 +4650,7 @@ local function render_dpstp(c, current_tp, embed_w)
     kv(t3 + 10, ry, iw, 'Total', ('%.1f%%'):format(c.total_haste or 0), over and HUD.bad or HUD.haste);
     if mouse_over(t3, y, tw, th) then
         local srcs = c.magic_haste_sources or {};
-        imgui.SetTooltip(('Haste (caps: gear 25%%, magic 43.75%%, ability 25%%)\n  Gear %g%%%s\n  Magic %.2f%%\n  Ability %g%%%s\n%s\n/dpstp hastecheck for the full list'):format(
+        imgui.SetTooltip(('Haste (caps: gear 25%%, magic 43.75%%, ability 30%%)\n  Gear %g%%%s\n  Magic %.2f%%\n  Ability %g%%%s\n%s\n/dpstp hastecheck for the full list'):format(
             raw_gear, over and (' (%g%% over cap, wasted)'):format(raw_gear - 25) or '', c.magic_haste or 0, c.ja_haste or 0,
             #srcs > 0 and ('\n  ' .. table.concat(srcs, '\n  ')) or '\n  no haste buffs',
             c.haste_estimated and '~ = estimated (spell not seen landing, or bard March)' or ''));
@@ -5069,7 +5236,7 @@ print_gear_audit = function()
             local desc = get_resource_text(res, 'Description');
             local ah = decode_gear_augments(item);
             local bh, bdw, bstp = get_item_haste(res), get_item_dual_wield(res), get_item_store_tp(res);
-            local src_h = lsb_gear_haste_items[id] ~= nil and 'server table' or (bh ~= 0 and 'item text' or '-');
+            local src_h = (dpbest and dpbest.server_stats and dpbest.server_stats[id]) and 'server stats' or (bh < 0 and 'LSB table' or (bh ~= 0 and 'item text' or '-'));
             local src_dw = lsb_dual_wield_items[id] ~= nil and 'server table' or (dual_wield_item_overrides[id] and 'override' or (bdw ~= 0 and 'item text' or '-'));
             local src_stp = lsb_store_tp_items[id] ~= nil and 'server table' or (bstp ~= 0 and 'item text' or '-');
             tot_h = tot_h + bh + ah.haste; tot_dw = tot_dw + bdw + ah.dual_wield; tot_stp = tot_stp + bstp + ah.store_tp;
@@ -5139,6 +5306,16 @@ dpstp_open_tab = function(tab)
     if dpequip then dpequip.set_tab(tab); end
 end
 
+-- true while your character is engaged (entity status 1)
+local function player_engaged()
+    local ok, v = pcall(function()
+        local mm = AshitaCore:GetMemoryManager();
+        local idx = mm:GetParty():GetMemberTargetIndex(0);
+        return idx ~= nil and idx ~= 0 and mm:GetEntity():GetStatus(idx) == 1;
+    end);
+    return ok and v == true;
+end
+
 -- Calculate / Simulate running in the background (dpbest.start_job): a progress bar
 -- in place of the tabs until it is done (the tabs would show half-made results).
 local function draw_busy()
@@ -5155,6 +5332,7 @@ local function draw_busy()
     local el = os.clock() - J.t0;
     imgui.TextDisabled(('%.1f s  (%.0f%% of that was this addon working; the game keeps running)'):format(el,
         el > 0 and math.min(100, (J.work or 0) / el * 100) or 0));
+    if J.paused then imgui.TextDisabled(('Paused while %s: it carries on by itself afterwards.'):format(J.paused)); end
     if J.cancel then imgui.TextDisabled('Cancelling...');
     elseif imgui.Button('Cancel##dpstp_busy_cancel') then dpbest.cancel_job(); end
     imgui.EndGroup();
@@ -5162,7 +5340,16 @@ end
 
 ashita.events.register('d3d_present', 'present_cb', function ()
     update_ws_return();
-    if dpbest ~= nil then dpbest.tick(); end
+    if dpbest ~= nil then
+        -- background work waits while you fight or the window is hidden (spares the CPU)
+        local why = nil;
+        if dpbest.busy() and dpbest.params.pause_busy ~= false then
+            if not state.visible[1] then why = 'the window is hidden';
+            elseif player_engaged() then why = 'you are fighting'; end
+        end
+        dpbest.paused = why;
+        dpbest.tick();
+    end
     if dpprestige ~= nil and dpprestige.tick then dpprestige.tick(); end
     if not state.visible[1] then return; end
     local player = AshitaCore:GetMemoryManager():GetPlayer();
